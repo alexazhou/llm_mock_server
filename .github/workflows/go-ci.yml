@@ -1,10 +1,14 @@
 name: Go CI
 
-# 触发口径（对齐 togo 的 release.yml「正式 tag 发版、-beta tag 只构建」）：
+# 触发口径（对齐 togo 的 release.yml「正式 tag 发版、其余 tag 只构建」）：
 #   - 所有分支的 push：常规检查 + 三平台构建产物，不发布；
 #   - 所有 PR、以及手动 workflow_dispatch：同上；
-#   - push 形如 `v*` 的 **tag**：同样跑检查与三平台构建；其中**正式 tag**（tag 名不含 `-beta`）
-#     额外发布 GitHub Release（draft，人工确认后点发布），`-beta` 一类预发布 tag **只构建不发布**。
+#   - push 形如 `v*` 的 **tag**：同样跑检查与三平台构建；**只有 tag 名严格匹配
+#     `v<整数>.<整数>.<整数>`（如 `v0.1.2`，不带任何后缀）才额外发布 GitHub Release
+#     （draft，人工确认后点发布）。`-beta` / `-rc` / `-alpha` / `-dev` 等带后缀的、
+#     以及 `v1.2`、`v1.2.3.4` 这类格式不完整的 tag，一律**只构建不发布**。
+#     格式判定在 `tag-gate` job 里做（GitHub 表达式没有正则，只能用 shell 的 `=~`），
+#     `release` job 据其输出决定跑还是 skipped。
 on:
   push:
     branches:
@@ -118,12 +122,43 @@ jobs:
           retention-days: 14
           overwrite: true
 
+  tag-gate:
+    name: Check tag format
+    # 只在 tag push 时跑：判定这次 tag 是不是「正式发版 tag」。
+    # GitHub 表达式没有正则，所以在 shell 里用 bash 的 `=~` 做严格匹配。
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      is_release: ${{ steps.match.outputs.is_release }}
+    # 与 release job 同理：本 job 不 checkout，必须覆盖 workflow 级 defaults 的 `src/` cwd，
+    # 否则 run 步骤会因为 runner 上不存在 `src/` 直接起不了 shell。
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - name: Match v<major>.<minor>.<patch>
+        id: match
+        run: |
+          set -euo pipefail
+          # 严格匹配：v + 三段十进制整数 + 结尾，**不允许任何后缀**（-rc/-beta/-alpha/-dev 都不行），
+          # 也不允许 v1.2 / v1.2.3.4 / v01.2.3 之外的变体（前导零按十进制写法也算，见下）。
+          pattern='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+          if [[ "${GITHUB_REF_NAME}" =~ ${pattern} ]]; then
+            echo "is_release=true" >> "${GITHUB_OUTPUT}"
+            echo "tag ${GITHUB_REF_NAME} 匹配正式发版格式 ⇒ 将创建 Release"
+          else
+            echo "is_release=false" >> "${GITHUB_OUTPUT}"
+            echo "tag ${GITHUB_REF_NAME} 不是 v<整数>.<整数>.<整数> ⇒ 只构建，不创建 Release"
+          fi
+
   release:
     name: Publish GitHub Release
-    needs: build
-    # 只有「正式 tag」才发布。分支/PR/dispatch 的 run、以及 `-beta` 一类预发布 tag 一律跳过本 job
-    # （`-beta` tag 走完 check + build 就结束，等于「只构建」）。
-    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-beta') }}
+    needs: [build, tag-gate]
+    # 只有「正式发版 tag」才发布：tag 名必须严格匹配 `v<整数>.<整数>.<整数>`，
+    # 由 tag-gate 判定后经 outputs 传递。分支/PR/dispatch 的 run、以及任何带后缀 /
+    # 格式不完整的 tag（`-beta`、`-rc`、`-alpha`、`-dev`、`v1.2`、`v1.2.3.4` …）都在此 skipped。
+    if: ${{ needs.tag-gate.outputs.is_release == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     # 关键：workflow 级 defaults 把 run 步骤的 cwd 钉在 Go 模块根 `src/`，而本 job 不做 checkout
