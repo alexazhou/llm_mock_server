@@ -1,11 +1,16 @@
 name: Go CI
 
-# 触发口径对齐 togo 项目（TeamAgent/.github/workflows/test.yml）：所有分支的 push（不含 tag）、
-# 所有 PR、以及手动 workflow_dispatch。tag 触发留给将来的 release 流水线。
+# 触发口径（对齐 togo 的 release.yml「正式 tag 发版、-beta tag 只构建」）：
+#   - 所有分支的 push：常规检查 + 三平台构建产物，不发布；
+#   - 所有 PR、以及手动 workflow_dispatch：同上；
+#   - push 形如 `v*` 的 **tag**：同样跑检查与三平台构建；其中**正式 tag**（tag 名不含 `-beta`）
+#     额外发布 GitHub Release（draft，人工确认后点发布），`-beta` 一类预发布 tag **只构建不发布**。
 on:
   push:
     branches:
       - '**'
+    tags:
+      - 'v*'
   pull_request:
   workflow_dispatch:
 
@@ -112,3 +117,65 @@ jobs:
           if-no-files-found: error
           retention-days: 14
           overwrite: true
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    # 只有「正式 tag」才发布。分支/PR/dispatch 的 run、以及 `-beta` 一类预发布 tag 一律跳过本 job
+    # （`-beta` tag 走完 check + build 就结束，等于「只构建」）。
+    if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-beta') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # workflow 级是 contents: read；创建 Release 必须写权，故在本 job 覆盖。
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: 'mock-server-*'
+          path: dist
+          merge-multiple: true
+
+      # 判据是「不发缺平台/缺架构的 Release」，不是「尽量全」：三份产物缺任何一份就红，
+      # 绝不静默发一个只有两个平台包的 release。
+      - name: Verify release artifacts present
+        run: |
+          set -euo pipefail
+          ls -l dist
+          missing=0
+          for artifact in \
+            mock-server-linux-amd64 \
+            mock-server-darwin-arm64 \
+            mock-server-windows-amd64.exe
+          do
+            if [ ! -f "dist/${artifact}" ]; then
+              echo "::error::missing release artifact: ${artifact}"
+              missing=1
+            fi
+          done
+          test "${missing}" -eq 0
+
+      # 下载回来的产物会丢可执行位，发出去用户拿到的是不可执行文件 —— 显式补回来。
+      - name: Restore executable bits
+        run: |
+          chmod +x dist/mock-server-linux-amd64 dist/mock-server-darwin-arm64
+          ls -l dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          name: ${{ github.ref_name }}
+          tag_name: ${{ github.ref_name }}
+          # 对齐 togo 口径：正式 tag 先建 **draft** Release（产物与来源说明都在里面），
+          # 由人检查后再手动点发布；tag 误推或产物有问题时不会直接对外可见。
+          # 若要改成自动发布，把 draft 置 false（只有这一处需要动）。
+          draft: true
+          prerelease: false
+          files: |
+            dist/mock-server-linux-amd64
+            dist/mock-server-darwin-arm64
+            dist/mock-server-windows-amd64.exe
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
