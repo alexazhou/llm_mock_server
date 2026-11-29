@@ -84,6 +84,11 @@ jobs:
           - goos: linux
             goarch: amd64
             ext: ''
+          # linux/arm64：给 Apple Silicon 的开发/测试机原生用，避免为跑容器测试去
+          # `--platform linux/amd64` 走 qemu 模拟——模拟层对时序/超时敏感的用例是假红温床。
+          - goos: linux
+            goarch: arm64
+            ext: ''
           - goos: darwin
             goarch: arm64
             ext: ''
