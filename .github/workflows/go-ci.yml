@@ -126,6 +126,13 @@ jobs:
     if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-beta') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # 关键：workflow 级 defaults 把 run 步骤的 cwd 钉在 Go 模块根 `src/`，而本 job 不做 checkout
+    # （产物来自 download-artifact），`src/` 在 runner 上并不存在 —— 不覆盖的话每个 run 步骤都会
+    # 报 "An error occurred trying to start process '/usr/bin/bash' with working directory ...
+    # /src: No such file or directory"。这里按 job 覆盖回仓库根。
+    defaults:
+      run:
+        working-directory: .
     # workflow 级是 contents: read；创建 Release 必须写权，故在本 job 覆盖。
     permissions:
       contents: write
