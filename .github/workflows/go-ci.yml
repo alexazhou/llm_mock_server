@@ -216,6 +216,10 @@ jobs:
         with:
           name: ${{ github.ref_name }}
           tag_name: ${{ github.ref_name }}
+          # target_commitish 不传时 GitHub 默认取仓库默认分支名（如 `master`），是个悬空引用：
+          # 若 tag 尚未存在、或发布时 master 已前进，Release 可能落到并非本次构建的 commit 上。
+          # 显式钉住触发本次运行的 sha，保证「发出来的资产 = 这次构建的 commit」。
+          target_commitish: ${{ github.sha }}
           # 对齐 togo 口径：正式 tag 先建 **draft** Release（产物与来源说明都在里面），
           # 由人检查后再手动点发布；tag 误推或产物有问题时不会直接对外可见。
           # 若要改成自动发布，把 draft 置 false（只有这一处需要动）。
