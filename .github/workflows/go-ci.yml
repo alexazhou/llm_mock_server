@@ -185,7 +185,7 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # 判据是「不发缺平台/缺架构的 Release」，不是「尽量全」：三份产物缺任何一份就红，
+      # 判据是「不发缺平台/缺架构的 Release」，不是「尽量全」：四份产物缺任何一份就红，
       # 绝不静默发一个只有两个平台包的 release。
       - name: Verify release artifacts present
         run: |
@@ -194,6 +194,7 @@ jobs:
           missing=0
           for artifact in \
             mock-server-linux-amd64 \
+            mock-server-linux-arm64 \
             mock-server-darwin-arm64 \
             mock-server-windows-amd64.exe
           do
@@ -207,7 +208,7 @@ jobs:
       # 下载回来的产物会丢可执行位，发出去用户拿到的是不可执行文件 —— 显式补回来。
       - name: Restore executable bits
         run: |
-          chmod +x dist/mock-server-linux-amd64 dist/mock-server-darwin-arm64
+          chmod +x dist/mock-server-linux-amd64 dist/mock-server-linux-arm64 dist/mock-server-darwin-arm64
           ls -l dist
 
       - name: Create GitHub Release
@@ -222,6 +223,7 @@ jobs:
           prerelease: false
           files: |
             dist/mock-server-linux-amd64
+            dist/mock-server-linux-arm64
             dist/mock-server-darwin-arm64
             dist/mock-server-windows-amd64.exe
         env:
