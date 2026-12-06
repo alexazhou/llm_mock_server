@@ -96,9 +96,27 @@ func ValidateScriptNode(file string, doc *yaml.Node) error {
 			}
 			inputFields := fieldMap(inputNode)
 			for key, n := range inputFields {
-				if key != "assert" {
+				if key != "assert" && key != "assert_scope" && key != "capture" {
 					return utils.NewPositionError(file, n, roundPath+".input."+key,
-						fmt.Sprintf("field %q is not allowed in input; input only accepts assert", key))
+						fmt.Sprintf("field %q is not allowed in input; input accepts assert, assert_scope and capture", key))
+				}
+			}
+			if n, ok := inputFields["assert_scope"]; ok {
+				if n.Kind != yaml.ScalarNode || n.Tag != "!!str" {
+					return utils.NewPositionError(file, n, roundPath+".input.assert_scope",
+						"assert_scope must be the string first or every")
+				}
+			}
+			if n, ok := inputFields["capture"]; ok {
+				if n.Kind != yaml.SequenceNode || len(n.Content) == 0 {
+					return utils.NewPositionError(file, n, roundPath+".input.capture",
+						"capture must be a non-empty list")
+				}
+				for j, item := range n.Content {
+					if item.Kind != yaml.MappingNode {
+						return utils.NewPositionError(file, item,
+							fmt.Sprintf("%s.input.capture[%d]", roundPath, j), "capture item must be a mapping")
+					}
 				}
 			}
 			if a, ok := inputFields["assert"]; ok {

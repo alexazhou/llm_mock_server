@@ -136,7 +136,9 @@ func assignRoundRanges(file string, doc *yaml.Node, compiled *CompiledScript) er
 			}
 			defaultIndex = i
 			cr.IsDefault = true
-			// default 不参与顺位：不推进 prevEnd、不占用任何下标。
+			// default 覆盖「所有未被显式区间认领的位置」，因此区间记为 [0, 到结尾]；
+			// 它不参与顺位、不推进 prevEnd，扫描时也由 IsDefault 单独处理。
+			cr.Start, cr.End = 0, -1
 			continue
 		}
 

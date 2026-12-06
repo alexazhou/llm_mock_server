@@ -30,9 +30,28 @@ type Round struct {
 	Default bool `yaml:"default"`
 }
 
-// RoundInput 只允许 assert，不参与 round 或 output 选择。
+// RoundInput 只做输入侧处理，不参与 round 或 output 选择：
+// assert 校验请求，assert_scope 决定断言在哪些轮次执行，capture 从请求里取变量。
 type RoundInput struct {
-	Assert AssertionList `yaml:"assert"`
+	Assert      AssertionList `yaml:"assert"`
+	AssertScope string        `yaml:"assert_scope"`
+	Capture     []Capture     `yaml:"capture"`
+}
+
+// Capture 是一条捕获声明：从某个系统 key（可选路径）用正则取一个或多个值，
+// 写成 round 内的变量，供 output 里的 {var: …} 引用。
+//
+// 单值形态用 Name（取第一个括号，或用 Group 指定第 N 个括号）；
+// 多值形态用 Vars（按顺序对应括号，数量必须与括号数一致）。
+type Capture struct {
+	Name  string   `yaml:"name"`
+	Vars  []string `yaml:"vars"`
+	Key   string   `yaml:"key"`
+	Field string   `yaml:"field"`
+	Mode  string   `yaml:"mode"`
+	Path  string   `yaml:"path"`
+	Regex string   `yaml:"regex"`
+	Group *int     `yaml:"group"`
 }
 
 // RoundOutput 是一个协议无关的输出声明。when 只出现在 outputs 候选项中。

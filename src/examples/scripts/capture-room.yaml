@@ -1,0 +1,21 @@
+version: 1
+id: capture-room
+
+# 应答里带上请求里的值：正则只写在 input.capture 一处，output 里用 {var: …} 引用。
+# 取不到 room 时用使用处的 default（general）；session 没有默认值，取不到会明确报错。
+rounds:
+  - input:
+      capture:
+        - name: room
+          key: request.body
+          regex: 'roomName: (\S+)'
+        - key: request.body
+          regex: 'roomName: (\S+)[\s\S]*?sessionId: (\S+)'
+          vars: [room_from_pair, session]
+    output:
+      content: "已加入房间"
+      tool_calls:
+        - name: send_chat_msg
+          arguments:
+            room_name: {var: room, default: general}
+            session_id: {var: session, default: unknown}

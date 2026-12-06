@@ -25,6 +25,8 @@ type CompiledText struct {
 	Literal    string
 	HasLiteral bool
 	Key        *SystemKey
+	// Var 是本轮捕获变量名（与 Key 互斥）；两者都为空表示静态字面量。
+	Var        string
 	Default    any
 	HasDefault bool
 }
@@ -37,11 +39,23 @@ func CompileTextValue(tv *model.TextValue) (*CompiledText, error) {
 	if tv.Ref == nil {
 		return &CompiledText{Literal: tv.Literal, HasLiteral: true}, nil
 	}
-	key, err := CompileSystemKey("system key reference", tv.Ref.Key, tv.Ref.Field, tv.Ref.Mode, tv.Ref.Path, true)
-	if err != nil {
-		return nil, err
+	var compiled *CompiledText
+	if tv.Ref.Var != "" {
+		// 捕获变量引用：field/mode/path 属于系统 key 参数，对变量没有意义。
+		if tv.Ref.Field != "" || tv.Ref.Mode != "" || tv.Ref.Path != "" {
+			return nil, fmt.Errorf("variable reference %q does not accept field/mode/path", tv.Ref.Var)
+		}
+		if err := validateVarName("variable reference", tv.Ref.Var); err != nil {
+			return nil, err
+		}
+		compiled = &CompiledText{Var: tv.Ref.Var}
+	} else {
+		key, err := CompileSystemKey("system key reference", tv.Ref.Key, tv.Ref.Field, tv.Ref.Mode, tv.Ref.Path, true)
+		if err != nil {
+			return nil, err
+		}
+		compiled = &CompiledText{Key: key}
 	}
-	compiled := &CompiledText{Key: key}
 	if tv.Ref.Default != nil {
 		value, err := utils.FromYAMLNode(tv.Ref.Default.Node)
 		if err != nil {
@@ -54,10 +68,20 @@ func CompileTextValue(tv *model.TextValue) (*CompiledText, error) {
 }
 
 // IsStatic 表示该字段不需要请求上下文即可求值（加载期可做长度校验）。
-func (t *CompiledText) IsStatic() bool { return t.Key == nil }
+func (t *CompiledText) IsStatic() bool { return t.Key == nil && t.Var == "" }
 
 // Resolve 求值：静态字面量直接返回；引用读取失败时报错，缺失时用 default。
 func (t *CompiledText) Resolve(ctx *model.RequestContext) (any, error) {
+	if t.Var != "" {
+		value, ok := ctx.Vars[t.Var]
+		if ok {
+			return value, nil
+		}
+		if t.HasDefault {
+			return t.Default, nil
+		}
+		return nil, fmt.Errorf("capture variable %q is not present in this request and has no default", t.Var)
+	}
 	if t.Key == nil {
 		return t.Literal, nil
 	}
@@ -261,28 +285,30 @@ func asOutputValueRef(n *yaml.Node) (*model.TextValue, bool, error) {
 	if n.Kind != yaml.MappingNode {
 		return nil, false, nil
 	}
-	hasKey := false
+	hasRef := false
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		keyNode := n.Content[i]
 		if keyNode.Kind != yaml.ScalarNode || keyNode.Tag != "!!str" {
 			return nil, false, nil
 		}
 		switch keyNode.Value {
-		case "key", "field", "mode", "path", "default":
+		case "key", "var", "field", "mode", "path", "default":
 		default:
 			return nil, false, nil
 		}
-		if keyNode.Value != "key" {
+		if keyNode.Value != "key" && keyNode.Value != "var" {
 			continue
 		}
 		if valueNode := n.Content[i+1]; valueNode.Kind != yaml.ScalarNode || valueNode.Tag != "!!str" {
 			return nil, false, nil
 		}
-		hasKey = true
+		hasRef = true
 	}
-	if !hasKey {
+	if !hasRef {
 		return nil, false, nil
 	}
+	// 只有 var 没有 key（或反之）也是引用形态，交给 UnmarshalYAML 判互斥/缺失；
+	// 但字段集合里没有 var 的普通对象必须原样当字面量处理。
 	var ref model.SystemKeyRef
 	if err := ref.UnmarshalYAML(n); err != nil {
 		return nil, true, err

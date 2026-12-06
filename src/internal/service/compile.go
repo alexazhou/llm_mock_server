@@ -35,7 +35,9 @@ type CompiledRound struct {
 	Index       int
 	Start, End  int
 	IsDefault   bool
+	AssertScope string
 	InputAssert []*CompiledAssertion
+	Captures    []*CompiledCapture
 	Outputs     []CompiledOutput
 }
 
@@ -81,6 +83,25 @@ func CompileScript(entry *model.Entry, doc *yaml.Node) (*CompiledScript, error) 
 			if err != nil {
 				return nil, err
 			}
+			switch round.Input.AssertScope {
+			case "", "first", "every":
+			default:
+				return nil, utils.NewPositionError(entry.AbsPath, utils.Lookup(roundNode, "input", "assert_scope"),
+					fmt.Sprintf("rounds[%d].input.assert_scope", i),
+					fmt.Sprintf("assert_scope must be first or every, got %q", round.Input.AssertScope))
+			}
+			cr.AssertScope = round.Input.AssertScope
+			captures, err := CompileCaptures(i, fmt.Sprintf("rounds[%d].input.capture", i), round.Input.Capture)
+			if err != nil {
+				var cce *captureCompileError
+				if errors.As(err, &cce) {
+					return nil, utils.NewPositionError(entry.AbsPath,
+						utils.Lookup(roundNode, "input", "capture", cce.Index),
+						fmt.Sprintf("rounds[%d].input.capture[%d]", i, cce.Index), cce.Message)
+				}
+				return nil, err
+			}
+			cr.Captures = captures
 		}
 		if round.Output != nil {
 			if len(round.Output.When) > 0 {
@@ -111,7 +132,28 @@ func CompileScript(entry *model.Entry, doc *yaml.Node) (*CompiledScript, error) 
 	if err := assignRoundRanges(entry.AbsPath, doc, compiled); err != nil {
 		return nil, err
 	}
+	compiled.Warnings = append(compiled.Warnings, neverRunAssertWarnings(entry.AbsPath, compiled)...)
 	return compiled, nil
+}
+
+// neverRunAssertWarnings 找出「写了 input.assert 但按当前 assert_scope 永远不会执行」的
+// round：default 轮，或覆盖多轮却用默认 first 的 round。故意只跑首项是合法用法，
+// 因此只给 WARN，但必须留痕——否则读者会以为每轮都校验了。
+func neverRunAssertWarnings(file string, compiled *CompiledScript) []string {
+	var warnings []string
+	for i := range compiled.Rounds {
+		round := &compiled.Rounds[i]
+		if len(round.InputAssert) == 0 || round.AssertScope == "every" {
+			continue
+		}
+		if !round.IsDefault && round.Start == round.End {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf(
+			"%s: rounds[%d]: input.assert only runs on the first position of this round (assert_scope: first); add assert_scope: every to run it on every match",
+			file, i))
+	}
+	return warnings
 }
 
 // compileAt 把断言编译错误映射到原始 YAML 断言项的位置。

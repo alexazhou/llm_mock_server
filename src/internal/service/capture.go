@@ -49,6 +49,9 @@ type CaptureRecord struct {
 	Result         string              `json:"result"`
 	FrameworkError *CaptureError       `json:"framework_error"`
 
+	// Vars 是本轮 input.capture 的结果（原样输出，不截断不脱敏）。
+	Vars map[string]any `json:"vars,omitempty"`
+
 	// 诊断面：断言/条件/步骤结果、实际写入字节数与结束原因。
 	Assertions   []any  `json:"assertions"`
 	Conditions   []any  `json:"conditions"`

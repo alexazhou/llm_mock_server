@@ -1,0 +1,27 @@
+version: 1
+id: range-repeat
+
+# 让应答按「第几次调用」重复或切换：
+#   output_count 0        → 先要工具
+#   output_count 1-3      → 同样的工具调用连续三次
+#   output_count >= 4     → 之后每次都是最终答复
+# output_count 是请求里已带的模型输出轮数（0 起），与 YAML 里 rounds 的条数无关。
+rounds:
+  - range: 0
+    output:
+      content: "先取一次数据"
+      tool_calls:
+        - name: get_weather
+          arguments:
+            city: beijing
+
+  - range: 1-3
+    output:
+      tool_calls:
+        - name: get_weather
+          arguments:
+            city: beijing
+
+  - range: '>3'
+    output:
+      content: "数据已经取到，结论是晴。"

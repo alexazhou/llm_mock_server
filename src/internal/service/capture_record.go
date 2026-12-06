@@ -68,6 +68,16 @@ func (rec *requestRecorder) setRoundOutcome(outputCount, roundIndex, roundDef in
 	})
 }
 
+// setVars 记录本轮 input.capture 的结果（空 map 也写入，表示「跑了但没抓到」）。
+func (rec *requestRecorder) setVars(vars map[string]any) {
+	if rec == nil || vars == nil {
+		return
+	}
+	rec.update(func(r *CaptureRecord) {
+		r.Vars = vars
+	})
+}
+
 // setRequestCount 记录已分配的 request.count。
 func (rec *requestRecorder) setRequestCount(count uint64) {
 	rec.update(func(r *CaptureRecord) {

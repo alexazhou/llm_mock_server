@@ -41,4 +41,7 @@ type RequestContext struct {
 	MatchedBy string
 	// Count 是 request.count；nil 表示尚未分配。
 	Count *uint64
+	// Vars 是本轮 input.capture 捕获到的变量：正则捕获是 string，直取保留原值类型。
+	// 每请求独立、不跨请求复用；output 里的 {var: …} 从这里取值。
+	Vars map[string]any
 }

@@ -48,6 +48,21 @@ func LocateRound(script *CompiledScript, outputCount int) (*CompiledRound, Match
 	return nil, MatchByNone, roundNotFound(script, outputCount)
 }
 
+// runInputAssert 判断本轮是否执行 input.assert：
+// every 每次命中都执行；first（默认）只在本轮首项执行，default 轮在 first 下不执行。
+func runInputAssert(round *CompiledRound, outputCount int) bool {
+	if len(round.InputAssert) == 0 {
+		return false
+	}
+	if round.AssertScope == "every" {
+		return true
+	}
+	if round.IsDefault {
+		return false
+	}
+	return outputCount == round.Start
+}
+
 // roundNotFound 构造 mock_round_not_found：错误码与标题保持不变（既有断言依赖），
 // 只在 details 里补充区间摘要，便于定位「为什么这一轮没有应答」。
 func roundNotFound(script *CompiledScript, outputCount int) *model.FrameworkError {

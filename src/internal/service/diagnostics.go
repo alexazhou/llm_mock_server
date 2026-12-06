@@ -64,6 +64,9 @@ func (d *Diagnostics) EmitRecord(rec CaptureRecord) {
 	if rec.OutputIndex != nil {
 		event["output_index"] = *rec.OutputIndex
 	}
+	if len(rec.Vars) > 0 {
+		event["vars"] = rec.Vars
+	}
 	if len(rec.Assertions) > 0 {
 		event["assertions"] = rec.Assertions
 	}

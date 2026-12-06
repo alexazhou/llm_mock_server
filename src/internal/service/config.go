@@ -196,6 +196,10 @@ func compileUsageNumber(raw *model.Value, path string) (UsageNumber, error) {
 		if err := ref.UnmarshalYAML(raw.Node); err != nil {
 			return UsageNumber{}, &model.FieldError{Path: fieldPath(path), Msg: err.Error()}
 		}
+		if ref.Var != "" {
+			return UsageNumber{}, &model.FieldError{Path: fieldPath(path),
+				Msg: "must be a non-negative integer or a system key reference; capture variables cannot be used in usage"}
+		}
 		compiled, err := CompileSystemKey(path, ref.Key, ref.Field, ref.Mode, ref.Path, true)
 		if err != nil {
 			return UsageNumber{}, &model.FieldError{Path: fieldPath(path), Msg: err.Error()}

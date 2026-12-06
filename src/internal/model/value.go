@@ -51,9 +51,11 @@ func (t *TextValue) UnmarshalYAML(n *yaml.Node) error {
 	return fmt.Errorf("must be a string or a system key reference")
 }
 
-// SystemKeyRef 是只读系统 key 引用，形如 {key: request.json_body, path: $.cached_tokens, default: 0}。
+// SystemKeyRef 是只读引用：要么读系统 key（key），要么读本轮捕获变量（var），二者互斥。
+// 两种形态共用同一套 field/mode/path/default 语法，保证 output 里的值引用只有一种写法。
 type SystemKeyRef struct {
 	Key     string
+	Var     string
 	Field   string
 	Mode    string
 	Path    string
@@ -68,11 +70,15 @@ func (r *SystemKeyRef) UnmarshalYAML(n *yaml.Node) error {
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		keyNode, valNode := n.Content[i], n.Content[i+1]
 		switch keyNode.Value {
-		case "key":
+		case "key", "var":
 			if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" || valNode.Value == "" {
-				return fmt.Errorf("system key reference field %q must be a non-empty string", "key")
+				return fmt.Errorf("reference field %q must be a non-empty string", keyNode.Value)
 			}
-			r.Key = valNode.Value
+			if keyNode.Value == "key" {
+				r.Key = valNode.Value
+			} else {
+				r.Var = valNode.Value
+			}
 		case "field", "mode", "path":
 			if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" {
 				return fmt.Errorf("system key reference field %q must be a string", keyNode.Value)
@@ -91,8 +97,11 @@ func (r *SystemKeyRef) UnmarshalYAML(n *yaml.Node) error {
 			return fmt.Errorf("unknown field %q in system key reference", keyNode.Value)
 		}
 	}
-	if r.Key == "" {
-		return fmt.Errorf("system key reference requires a non-empty field \"key\"")
+	switch {
+	case r.Key != "" && r.Var != "":
+		return fmt.Errorf("a reference must use either \"key\" or \"var\", not both")
+	case r.Key == "" && r.Var == "":
+		return fmt.Errorf("a reference requires a non-empty field \"key\" or \"var\"")
 	}
 	return nil
 }

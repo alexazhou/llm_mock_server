@@ -217,10 +217,28 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 	if ferr != nil {
 		return fail(ferr)
 	}
-	results, ferr = runAssertions(round.InputAssert, ctx, "round.input.assert")
-	recorder.setAssertions(results)
-	if ferr != nil {
-		return fail(ferr)
+	// input.assert 只在 assert_scope 允许时执行：默认 first 只在本轮首项跑，
+	// default 轮在 first 下不跑（它没有「首项」概念）。
+	if runInputAssert(round, ctx.OutputCount) {
+		results, ferr = runAssertions(round.InputAssert, ctx, "round.input.assert")
+		recorder.setAssertions(results)
+		if ferr != nil {
+			return fail(ferr)
+		}
+	}
+	// 捕获在断言之后执行（断言失败时不做无用的正则），且不受 assert_scope 影响。
+	if len(round.Captures) > 0 {
+		vars := make(map[string]any, len(round.Captures))
+		for _, capture := range round.Captures {
+			if err := capture.Evaluate(ctx, vars); err != nil {
+				ferr := model.NewFrameworkError(model.CodeOutputPrepareError, "capture evaluation failed")
+				ferr.WithDetails("error", err.Error())
+				recorder.setVars(vars)
+				return fail(withBase(ferr, ctx))
+			}
+		}
+		ctx.Vars = vars
+		recorder.setVars(vars)
 	}
 
 	// 输入断言全部通过后才分配 request.count。

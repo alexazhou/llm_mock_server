@@ -30,6 +30,10 @@ func compileOutputTransport(loaded *Loaded) error {
 				if err := compileOneOutput(candidate, compiled, base, path, scriptDir, limits); err != nil {
 					return err
 				}
+				// {var: …} 必须来自本 round 的捕获声明：悬空引用在加载期直接拒绝。
+				if err := CheckVarRefs(file, base, path, compiled.Rounds[i].Captures); err != nil {
+					return err
+				}
 			}
 		}
 	}

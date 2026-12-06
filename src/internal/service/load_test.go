@@ -88,7 +88,7 @@ func TestLoadRejectsInvalidScripts(t *testing.T) {
 		{"path field on output", "version: 1\nid: a\nrounds:\n  - output:\n      path: /x\n", "must not declare \"path\""},
 		{"when on single output", "version: 1\nid: a\nrounds:\n  - output:\n      when:\n        - key: request.count\n          op: eq\n          expected: 1\n      content: x\n", "when is only allowed on outputs candidates"},
 		{"unknown round field", "version: 1\nid: a\nrounds:\n  - config: {}\n    output: {}\n", "not allowed in a round"},
-		{"unknown input field", "version: 1\nid: a\nrounds:\n  - input:\n      content: x\n    output: {}\n", "input only accepts assert"},
+		{"unknown input field", "version: 1\nid: a\nrounds:\n  - input:\n      content: x\n    output: {}\n", "input accepts assert, assert_scope and capture"},
 		{"null config", "version: 1\nid: a\nconfig:\nrounds:\n  - output: {}\n", "must not be null"},
 		{"status out of range", "version: 1\nid: a\nconfig:\n  status: 600\nrounds:\n  - output: {}\n", "between 200 and 599"},
 		{"reserved header", "version: 1\nid: a\nconfig:\n  headers:\n    Content-Length: \"1\"\nrounds:\n  - output: {}\n", "reserved by the mock framework"},
