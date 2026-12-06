@@ -62,9 +62,31 @@ func ValidateScriptNode(file string, doc *yaml.Node) error {
 			return err
 		}
 		for key, n := range roundFields {
-			if key != "input" && key != "output" && key != "outputs" {
+			if key != "input" && key != "output" && key != "outputs" && key != "range" && key != "default" {
 				return utils.NewPositionError(file, n, utils.JoinPath(roundPath, key),
-					fmt.Sprintf("field %q is not allowed in a round; a round only accepts input, output and outputs", key))
+					fmt.Sprintf("field %q is not allowed in a round; a round accepts input, output, outputs, range and default", key))
+			}
+		}
+		if n, ok := roundFields["range"]; ok {
+			// 只接受标量：字符串或整数（整数由 yaml 转成文本再解析）。布尔/浮点等
+			// 交给加载期解析报「非法 range」，这里只拦明显不是标量的写法。
+			if n.Kind != yaml.ScalarNode {
+				return utils.NewPositionError(file, n, roundPath+".range",
+					"range must be a scalar such as 3, 3-5 or '>5'")
+			}
+			if n.Tag == "!!null" {
+				return utils.NewPositionError(file, n, roundPath+".range",
+					"range must not be null; omit the field to use the sequential position")
+			}
+			if n.Tag == "!!map" || n.Tag == "!!seq" || n.Tag == "!!bool" {
+				return utils.NewPositionError(file, n, roundPath+".range",
+					fmt.Sprintf("range must be a string or an integer such as 3, 3-5 or '>5', got %s", n.Tag))
+			}
+		}
+		if n, ok := roundFields["default"]; ok {
+			if n.Tag != "!!bool" {
+				return utils.NewPositionError(file, n, roundPath+".default",
+					"default must be a boolean (true)")
 			}
 		}
 		if _, ok := roundFields["input"]; ok {

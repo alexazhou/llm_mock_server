@@ -55,6 +55,12 @@ func (d *Diagnostics) EmitRecord(rec CaptureRecord) {
 	if rec.RoundIndex != nil {
 		event["round_index"] = *rec.RoundIndex
 	}
+	if rec.RoundDef != nil {
+		event["round_def"] = *rec.RoundDef
+	}
+	if rec.MatchedBy != "" {
+		event["matched_by"] = rec.MatchedBy
+	}
 	if rec.OutputIndex != nil {
 		event["output_index"] = *rec.OutputIndex
 	}

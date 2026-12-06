@@ -45,14 +45,25 @@ func (rec *requestRecorder) setBody(body []byte, parsed any) {
 	rec.capture.SetBody(rec.record, body, parsed)
 }
 
-// setOutputCount 记录 request.output_count 与 round.index（0 表示未定位）。
-func (rec *requestRecorder) setOutputCount(outputCount, roundIndex int) {
+// setRoundOutcome 记录 request.output_count、round.index / round_def 与 matched_by。
+// roundIndex/roundDef 为 0 表示尚未定位；matchedBy 为空表示本轮还没走到定位。
+func (rec *requestRecorder) setRoundOutcome(outputCount, roundIndex, roundDef int, matchedBy string) {
+	if rec == nil {
+		return
+	}
 	rec.update(func(r *CaptureRecord) {
 		output := outputCount
 		round := roundIndex
+		definition := roundDef
 		r.OutputCount = &output
 		if roundIndex > 0 {
 			r.RoundIndex = &round
+		}
+		if roundDef > 0 {
+			r.RoundDef = &definition
+		}
+		if matchedBy != "" {
+			r.MatchedBy = matchedBy
 		}
 	})
 }

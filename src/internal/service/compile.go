@@ -19,11 +19,22 @@ type CompiledScript struct {
 	Script *model.Script
 	Assert []*CompiledAssertion
 	Rounds []CompiledRound
+
+	// DefaultRound 是兜底轮的 Rounds 下标；-1 表示没有声明 default。
+	DefaultRound int
+	// RangeSummary 是按起点排序的区间摘要（如 "0, 1-3, >=4"），用于诊断与报错 details。
+	RangeSummary string
+	// Warnings 是加载期产生的告警（区间空洞等）：不影响加载，由入口打印到 stderr。
+	Warnings []string
 }
 
-// CompiledRound 是一轮输出：Index 从 1 开始（等于 output_count + 1）。
+// CompiledRound 是一轮输出。Index 是「第几条 round 配置」（1 起），与
+// output_count 没有固定关系；Start/End 是该 round 负责的 output_count 闭区间
+// （End == -1 表示到结尾）。
 type CompiledRound struct {
 	Index       int
+	Start, End  int
+	IsDefault   bool
 	InputAssert []*CompiledAssertion
 	Outputs     []CompiledOutput
 }
@@ -95,6 +106,10 @@ func CompileScript(entry *model.Entry, doc *yaml.Node) (*CompiledScript, error) 
 			}
 		}
 		compiled.Rounds = append(compiled.Rounds, cr)
+	}
+	// 区间分配与校验：range 解析、重叠、default 位置/数量/互斥、空洞告警。
+	if err := assignRoundRanges(entry.AbsPath, doc, compiled); err != nil {
+		return nil, err
 	}
 	return compiled, nil
 }

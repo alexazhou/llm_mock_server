@@ -54,6 +54,7 @@ func runServe(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return constants.ExitConfigError
 	}
+	printWarnings(stderr, loaded.Warnings)
 
 	listener, err := net.Listen("tcp", loaded.Resolved.Listen)
 	if err != nil {
@@ -82,6 +83,7 @@ func runValidate(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stderr, err)
 		return constants.ExitConfigError
 	}
+	printWarnings(stderr, loaded.Warnings)
 	fmt.Fprintf(stdout, "ok: %d scripts\n", loaded.Registry.Len())
 	return constants.ExitOK
 }
@@ -103,6 +105,14 @@ func runScripts(args []string, stdout, stderr io.Writer) int {
 	}
 	fmt.Fprintln(stdout, string(payload))
 	return constants.ExitOK
+}
+
+// printWarnings 把加载期告警逐行写到 stderr。告警不影响退出码：
+// 故意留洞、故意让断言只跑一次都是合法写法，但必须留下痕迹。
+func printWarnings(stderr io.Writer, warnings []string) {
+	for _, warning := range warnings {
+		fmt.Fprintf(stderr, "warn: %s\n", warning)
+	}
 }
 
 // parseConfigFlag 解析 --config 参数。未知参数返回非零退出码。

@@ -16,10 +16,18 @@ type Script struct {
 }
 
 // Round 是一轮模型输出。output 与 outputs 互斥，input 只做输入校验。
+// Range 声明该 round 负责的 output_count 区间（nil 表示按顺位取）；Default 声明兜底轮。
 type Round struct {
 	Input   *RoundInput   `yaml:"input"`
 	Output  *RoundOutput  `yaml:"output"`
 	Outputs []RoundOutput `yaml:"outputs"`
+
+	// Range 是 output_count 区间声明："3"、"3-5"、">5"（也接受 "6-"）。
+	// 用指针区分「省略」（nil，按顺位）与「显式空串」（非 nil 且为空，加载期报错）。
+	Range *string `yaml:"range"`
+	// Default 为 true 时该 round 兜底所有未被显式 range 覆盖的 output_count：
+	// 最多一条、必须最后一条、不参与顺位、与 Range 互斥。
+	Default bool `yaml:"default"`
 }
 
 // RoundInput 只允许 assert，不参与 round 或 output 选择。

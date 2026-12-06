@@ -22,6 +22,9 @@ type Loaded struct {
 	Registry   *model.Registry
 	// Compiled 是加载期编译完成的剧本（按 id），运行期只读。
 	Compiled map[string]*CompiledScript
+	// Warnings 是加载期告警（区间空洞、永不执行的断言等）：不影响加载成功，
+	// 由入口打印到 stderr，保证「漏写一轮」这类事故留痕。
+	Warnings []string
 }
 
 // Load 严格加载 server.yaml 与其 scripts_dir 下的全部剧本。
@@ -60,7 +63,7 @@ func Load(configPath string) (*Loaded, error) {
 		scriptsDir = filepath.Join(filepath.Dir(absConfig), scriptsDir)
 	}
 
-	registry, compiled, err := loadScripts(scriptsDir)
+	registry, compiled, warnings, err := loadScripts(scriptsDir)
 	if err != nil {
 		return nil, err
 	}
@@ -71,6 +74,7 @@ func Load(configPath string) (*Loaded, error) {
 		ScriptsDir: scriptsDir,
 		Registry:   registry,
 		Compiled:   compiled,
+		Warnings:   warnings,
 	}
 	// 输出配置、steps 与 fixture 在加载期一次性编译与校验；失败即启动失败。
 	if err := compileOutputTransport(loaded); err != nil {
@@ -140,53 +144,55 @@ func ValidateServerNode(file string, doc *yaml.Node) error {
 }
 
 // loadScripts 按字典序加载全部剧本并检查 id 唯一性。
-func loadScripts(scriptsDir string) (*model.Registry, map[string]*CompiledScript, error) {
+func loadScripts(scriptsDir string) (*model.Registry, map[string]*CompiledScript, []string, error) {
 	files, err := ScanScriptFiles(scriptsDir)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	entries := make([]*model.Entry, 0, len(files))
+	warnings := make([]string, 0)
 	seen := make(map[string]*model.Entry, len(files))
 	compiled := make(map[string]*CompiledScript, len(files))
 	for _, rel := range files {
 		absPath := filepath.Join(scriptsDir, filepath.FromSlash(rel))
 		data, err := os.ReadFile(absPath)
 		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", absPath, err)
+			return nil, nil, nil, fmt.Errorf("%s: %w", absPath, err)
 		}
 		doc, err := utils.DecodeSingleDocument(data, absPath)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		// 先做结构校验（字段集合、互斥关系），它能给出比通用未知字段更准确的诊断；
 		// 再做严格解码，捕获未知字段与无效类型。
 		if err := ValidateScriptNode(absPath, doc); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		var script model.Script
 		if err := utils.DecodeStrictInto(data, absPath, doc, &script); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if err := NewNullRejecter(&script).Check(absPath, doc, ""); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if err := ValidateScriptSemantics(absPath, doc, &script); err != nil {
-			return nil, nil, err
+			return nil, nil, nil, err
 		}
 		if prev, ok := seen[script.ID]; ok {
-			return nil, nil, DuplicateIDError(absPath, doc, script.ID, prev.RelPath)
+			return nil, nil, nil, DuplicateIDError(absPath, doc, script.ID, prev.RelPath)
 		}
 		entry := &model.Entry{RelPath: rel, AbsPath: absPath, Script: &script}
 		if _, ok := compiled[script.ID]; !ok {
 			// 断言与 when 条件在加载期编译；失败即启动失败。
 			compiledScript, err := CompileScript(entry, doc)
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, nil, err
 			}
 			compiled[script.ID] = compiledScript
+			warnings = append(warnings, compiledScript.Warnings...)
 		}
 		seen[script.ID] = entry
 		entries = append(entries, entry)
 	}
-	return model.NewRegistry(entries), compiled, nil
+	return model.NewRegistry(entries), compiled, warnings, nil
 }

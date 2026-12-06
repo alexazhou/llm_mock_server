@@ -43,6 +43,8 @@ type CaptureRecord struct {
 	RequestCount   *uint64             `json:"request_count"`
 	OutputCount    *int                `json:"output_count"`
 	RoundIndex     *int                `json:"round_index"`
+	RoundDef       *int                `json:"round_def,omitempty"`
+	MatchedBy      string              `json:"matched_by,omitempty"`
 	OutputIndex    *int                `json:"output_index"`
 	Result         string              `json:"result"`
 	FrameworkError *CaptureError       `json:"framework_error"`

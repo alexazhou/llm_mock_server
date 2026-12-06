@@ -15,17 +15,50 @@ type CandidateResult struct {
 	Conditions []AssertionResult
 }
 
-// LocateRound 用 rounds[output_count] 定位唯一 round：不存游标、不按调用次数推进、
-// 越界不循环也不回退。
-func LocateRound(script *CompiledScript, outputCount int) (*CompiledRound, *model.FrameworkError) {
-	if outputCount < 0 || outputCount >= len(script.Rounds) {
-		ferr := model.NewFrameworkError(model.CodeRoundNotFound,
-			fmt.Sprintf("no round for output_count %d (script has %d rounds)", outputCount, len(script.Rounds)))
-		ferr.WithDetails("output_count", outputCount)
-		ferr.WithDetails("round_count", len(script.Rounds))
-		return nil, ferr
+// MatchKind 说明一条 round 是被显式 range 命中，还是由 default 兜底。
+type MatchKind string
+
+const (
+	// MatchByRange 表示命中了显式声明的区间（含按顺位分配的区间）。
+	MatchByRange MatchKind = "range"
+	// MatchByDefault 表示没有任何区间覆盖，由 default 轮兜底。
+	MatchByDefault MatchKind = "default"
+	// MatchByNone 表示既没有区间覆盖也没有 default。
+	MatchByNone MatchKind = "unmatched"
+)
+
+// LocateRound 按 output_count 定位唯一 round：先扫显式区间，未覆盖时用 default 兜底。
+// 不存游标、不按调用次数推进、不循环也不回退。
+func LocateRound(script *CompiledScript, outputCount int) (*CompiledRound, MatchKind, *model.FrameworkError) {
+	if outputCount < 0 {
+		return nil, MatchByNone, roundNotFound(script, outputCount)
 	}
-	return &script.Rounds[outputCount], nil
+	for i := range script.Rounds {
+		round := &script.Rounds[i]
+		if round.IsDefault {
+			continue
+		}
+		if outputCount >= round.Start && (round.End == -1 || outputCount <= round.End) {
+			return round, MatchByRange, nil
+		}
+	}
+	if script.DefaultRound >= 0 && script.DefaultRound < len(script.Rounds) {
+		return &script.Rounds[script.DefaultRound], MatchByDefault, nil
+	}
+	return nil, MatchByNone, roundNotFound(script, outputCount)
+}
+
+// roundNotFound 构造 mock_round_not_found：错误码与标题保持不变（既有断言依赖），
+// 只在 details 里补充区间摘要，便于定位「为什么这一轮没有应答」。
+func roundNotFound(script *CompiledScript, outputCount int) *model.FrameworkError {
+	ferr := model.NewFrameworkError(model.CodeRoundNotFound,
+		fmt.Sprintf("no round for output_count %d (script has %d rounds)", outputCount, len(script.Rounds)))
+	ferr.WithDetails("output_count", outputCount)
+	ferr.WithDetails("round_count", len(script.Rounds))
+	if script.RangeSummary != "" {
+		ferr.WithDetails("ranges", script.RangeSummary)
+	}
+	return ferr
 }
 
 // MatchOutput 按 YAML 顺序匹配 outputs：条件列表 AND、取首个匹配项；
@@ -76,6 +109,12 @@ func BaseDetails(ctx *model.RequestContext) map[string]any {
 	}
 	if ctx.RoundIndex > 0 {
 		details["round_index"] = ctx.RoundIndex
+	}
+	if ctx.RoundDef > 0 {
+		details["round_def"] = ctx.RoundDef
+	}
+	if ctx.MatchedBy != "" {
+		details["matched_by"] = ctx.MatchedBy
 	}
 	if ctx.Count != nil {
 		details["request_count"] = *ctx.Count

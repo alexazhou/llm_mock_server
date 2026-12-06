@@ -202,13 +202,15 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 	ctx.OutputCount = parsed.OutputCount
 	ctx.RoundInput = parsed.RoundInput
 
-	round, ferr := LocateRound(script, ctx.OutputCount)
+	round, matchedBy, ferr := LocateRound(script, ctx.OutputCount)
 	if ferr != nil {
-		recorder.setOutputCount(ctx.OutputCount, 0)
+		recorder.setRoundOutcome(ctx.OutputCount, 0, 0, string(matchedBy))
 		return fail(withBase(ferr, ctx))
 	}
 	ctx.RoundIndex = round.Index
-	recorder.setOutputCount(ctx.OutputCount, round.Index)
+	ctx.RoundDef = round.Index
+	ctx.MatchedBy = string(matchedBy)
+	recorder.setRoundOutcome(ctx.OutputCount, round.Index, round.Index, ctx.MatchedBy)
 
 	results, ferr := runAssertions(script.Assert, ctx, "assert")
 	recorder.setAssertions(results)

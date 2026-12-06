@@ -33,7 +33,12 @@ type RequestContext struct {
 	// RoundInput 是最后一个历史模型输出之后新增的输入项列表。
 	RoundInput any
 	// RoundIndex 是定位到的 round 序号（1 起）；0 表示尚未定位。
+	// 它是「第几条 round 配置」，与 OutputCount 没有固定换算关系。
 	RoundIndex int
+	// RoundDef 与 RoundIndex 同值，是诊断里对外承诺的字段名。
+	RoundDef int
+	// MatchedBy 说明 round 是被显式区间命中（range）还是由 default 兜底（default）。
+	MatchedBy string
 	// Count 是 request.count；nil 表示尚未分配。
 	Count *uint64
 }
