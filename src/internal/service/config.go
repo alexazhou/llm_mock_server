@@ -57,7 +57,7 @@ func (c *EffectiveConfig) Streaming(requestStream bool) bool {
 }
 
 // ResolveOutputConfig 按回退链计算有效输出配置。返回的 *model.FieldError 路径相对
-// output.config（例如 config.usage.input_tokens），调用方据此定位原始 YAML 节点。
+// output.config（例如 usage.input_tokens），调用方据此定位原始 YAML 节点。
 func ResolveOutputConfig(out *model.OutputConfig, script *model.ScriptConfig, defaults model.ScriptDefaults) (*EffectiveConfig, error) {
 	effective := &EffectiveConfig{
 		Stream:     defaults.Stream,
@@ -161,7 +161,7 @@ func applyDynamicUsage(usage *EffectiveUsage, cfg *model.UsageOverride) error {
 		if field.raw == nil {
 			continue
 		}
-		number, err := compileUsageNumber(field.raw, "config.usage."+field.name)
+		number, err := compileUsageNumber(field.raw, "usage."+field.name)
 		if err != nil {
 			return err
 		}

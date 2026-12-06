@@ -361,7 +361,8 @@ rounds:
 	}
 }
 
-// TestAssertScopeFirstAndEvery 验证 assert_scope 的执行时机，且 capture 不受影响。
+// TestAssertScopeFirstAndEvery 验证 assert_scope 的执行时机，并确认 capture 不受它影响
+// （剧本里同时声明 capture：断言被跳过的那一轮，变量仍然必须被抓到）。
 func TestAssertScopeFirstAndEvery(t *testing.T) {
 	script := `version: 1
 id: api
@@ -372,16 +373,28 @@ rounds:
         - key: request.body
           op: contains
           expected: 'guard'
+      capture:
+        - name: room
+          key: request.body
+          regex: 'roomName: (\S+)'
     output:
-      content: ok
+      content: {var: room, default: no-room}
 `
 	executor := newExecutor(t, "", map[string]string{"api.yaml": script})
 	// 首项（output_count=0）带 guard 通过并捕获；后续轮次即使不带 guard 也不再校验。
-	if _, err := runOpenAI(t, executor, "api", captureBody("guard")); err != nil {
+	if _, err := runOpenAI(t, executor, "api", captureBody("guard roomName: kitchen ")); err != nil {
 		t.Fatalf("first position must run the assertion: %v", err)
 	}
-	if _, err := runOpenAI(t, executor, "api", openaiBody(1)); err != nil {
+	// output_count=1 走 first 跳过断言的分支：断言里的 guard 不在请求里也不该失败，
+	// 同时 capture 必须照常执行（变量抓到 balcony，而不是落到 default）。
+	// 注意请求里要带一条 assistant 历史，output_count 才是 1。
+	body, err := runOpenAI(t, executor, "api",
+		`{"model":"m","messages":[{"role":"user","content":"roomName: balcony "},{"role":"assistant","content":"a"}]}`)
+	if err != nil {
 		t.Fatalf("first scope must skip the assertion on later positions: %v", err)
+	}
+	if !strings.Contains(body, "balcony") {
+		t.Fatalf("capture must still run when the assertion is skipped, body = %q", body)
 	}
 
 	everyScript := strings.Replace(script, "    input:", "    input:\n      assert_scope: every", 1)
