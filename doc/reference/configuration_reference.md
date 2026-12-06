@@ -550,7 +550,7 @@ rounds:
 - `group` 越界（超出括号数）；
 - `vars` 数量与括号数不一致；
 - `name` 与 `vars` 同时缺省或同时出现；省略 `regex` 时写了 `vars` / `group`；
-- 变量名非法（只允许 `^[A-Za-z_][A-Za-z0-9_]*$`）、与系统 key 前缀（`request.` / `script.` / `round.`）重名、同一 round 内重名；
+- 变量名非法（只允许 `^[A-Za-z_][A-Za-z0-9_]*$`，不允许点号 —— 因此天然不会与系统 key（`request.*` / `script.*` / `round.*`）重名）、同一 round 内重名；
 - **悬空引用**：`output` 里用了本轮没有声明的 `{var: …}`。
 
 ### 7.3 与系统 key 引用的关系
