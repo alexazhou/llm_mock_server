@@ -27,6 +27,12 @@ type CaptureError struct {
 
 // CaptureRecord 是单次剧本请求的捕获记录，同时是 `GET /_test/requests` 的数组元素。
 // 字段名按技术设计 §8 的清单：receivedAt 保持设计中的驼峰写法，其余为下划线。
+
+// InjectedRecord 说明本请求命中了注入队列：哪个脚本、该脚本注入流里的第几条（0 起）。
+type InjectedRecord struct {
+	ScriptID string `json:"script_id"`
+	Index    int    `json:"index"`
+}
 type CaptureRecord struct {
 	Sequence       uint64              `json:"sequence"`
 	RequestID      string              `json:"request_id"`
@@ -48,6 +54,11 @@ type CaptureRecord struct {
 	OutputIndex    *int                `json:"output_index"`
 	Result         string              `json:"result"`
 	FrameworkError *CaptureError       `json:"framework_error"`
+
+	// Injected 表示本请求命中了注入队列（不再走 round 定位）：script_id 与注入序号。
+	Injected *InjectedRecord `json:"injected,omitempty"`
+	// WaitedSignal 是本请求按顺序执行过的 wait.signal（信号名、等了多久、是否超时）。
+	WaitedSignal []WaitedSignalRecord `json:"waited_signal,omitempty"`
 
 	// Vars 是本轮 input.capture 的结果（原样输出，不截断不脱敏）。
 	Vars map[string]any `json:"vars,omitempty"`

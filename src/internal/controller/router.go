@@ -37,7 +37,7 @@ func Routes(reg *model.Registry) []Route {
 // 返回统一 JSON 405，不使用 Go 默认纯文本错误页。
 func NewRouter(loaded *service.Loaded, opts ...service.Option) *http.ServeMux {
 	executor := service.NewExecutor(loaded, opts...)
-	admin := service.NewAdmin(loaded, executor.Counters, executor.Capture)
+	admin := service.NewAdmin(loaded, executor.Counters, executor.Capture, executor.Signals, executor.Inject)
 	mux := http.NewServeMux()
 	registerAdmin(mux, admin)
 	registerModels(mux)

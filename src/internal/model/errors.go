@@ -26,6 +26,15 @@ const (
 	CodeCaptureRecordTooLarge   = "mock_capture_record_too_large"
 	CodeCounterResetConflict    = "mock_counter_reset_conflict"
 	CodeCounterUnknownScript    = "mock_counter_unknown_script"
+
+	// 事件注入（inject）与信号等待（signal）新增。设计稿只规定了「4xx 拒绝」与
+	// 「on_timeout: error 是协议错误」，没有给出码名与状态码，取值见交付报告的
+	// 「文档空白」一节。
+	CodeInjectInvalid       = "mock_inject_invalid"
+	CodeInjectLimitExceeded = "mock_inject_limit_exceeded"
+	CodeSignalInvalid       = "mock_signal_invalid"
+	CodeSignalLimitExceeded = "mock_signal_limit_exceeded"
+	CodeWaitTimeout         = "mock_wait_timeout"
 )
 
 // FrameworkError 是响应头提交之前统一返回的结构化错误。
@@ -79,6 +88,14 @@ func StatusForCode(code string) int {
 		return http.StatusInternalServerError
 	case CodeCaptureInstanceMismatch, CodeCounterUnknownScript:
 		return http.StatusBadRequest
+	case CodeInjectInvalid, CodeSignalInvalid:
+		return http.StatusBadRequest
+	case CodeInjectLimitExceeded, CodeSignalLimitExceeded:
+		// 容量类拒绝：与容量超限同一口径（不静默丢弃，调用方需自己收敛）。
+		return http.StatusConflict
+	case CodeWaitTimeout:
+		// on_timeout: error —— 等到超时仍未收到信号，按协议错误返回。
+		return http.StatusGatewayTimeout
 	case CodeCaptureWindowLost, CodeCounterResetConflict:
 		// fail closed：窗口不完整或有活动请求时不能让调用方把结果当成完整通过。
 		return http.StatusConflict

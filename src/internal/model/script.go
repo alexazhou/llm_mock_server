@@ -142,6 +142,8 @@ type UsageOverride struct {
 type Steps []Step
 
 // Step 是一个 send / wait / end 操作。
+// signal / payload / timeout / on_timeout 只用于 wait：wait 只有两种形态——
+// duration（时间等待）与 signal（等一个测试信号，可带 timeout）。
 type Step struct {
 	Op       string        `yaml:"op"`
 	Source   string        `yaml:"source"`
@@ -154,6 +156,11 @@ type Step struct {
 	Count    *int          `yaml:"count"`
 	Base64   *string       `yaml:"base64"`
 	Fixture  *string       `yaml:"fixture"`
+	Signal   string        `yaml:"signal"`
+	Payload  string        `yaml:"payload"`
+	Timeout  *Duration     `yaml:"timeout"`
+	// OnTimeout 只允许出现在带 timeout 的 signal 等待上：continue（默认）/ abort / error。
+	OnTimeout string `yaml:"on_timeout"`
 }
 
 // Chunks 是 send 的字节分片设置，size 与 sizes 只能二选一。

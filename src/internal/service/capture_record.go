@@ -94,6 +94,26 @@ func (rec *requestRecorder) setOutputIndex(index int) {
 	})
 }
 
+// setInjected 记录本请求命中了注入队列（script_id 与注入序号）。
+func (rec *requestRecorder) setInjected(scriptID string, index int) {
+	if rec == nil {
+		return
+	}
+	rec.update(func(r *CaptureRecord) {
+		r.Injected = &InjectedRecord{ScriptID: scriptID, Index: index}
+	})
+}
+
+// appendWaitedSignals 追加 wait.signal 的等待记录（按执行顺序，可多次调用）。
+func (rec *requestRecorder) appendWaitedSignals(records []WaitedSignalRecord) {
+	if rec == nil || len(records) == 0 {
+		return
+	}
+	rec.update(func(r *CaptureRecord) {
+		r.WaitedSignal = append(r.WaitedSignal, records...)
+	})
+}
+
 // setConditions 记录 outputs.when 的逐候选条件求值结果（含未命中与 fallback）。
 func (rec *requestRecorder) setConditions(candidates []CandidateResult) {
 	if len(candidates) == 0 {

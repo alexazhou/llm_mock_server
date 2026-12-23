@@ -19,6 +19,20 @@ type ServerConfig struct {
 	Transport  *TransportConfig `yaml:"transport"`
 	Runtime    *RuntimeConfig   `yaml:"runtime"`
 	Capture    *CaptureConfig   `yaml:"capture"`
+	Inject     *InjectConfig    `yaml:"inject"`
+	Signals    *SignalsConfig   `yaml:"signals"`
+}
+
+// InjectConfig 是事件注入队列的容量上限（POST /_test/inject.json）。
+type InjectConfig struct {
+	MaxQueues            *int64 `yaml:"max_queues"`
+	MaxResponsesPerQueue *int64 `yaml:"max_responses_per_queue"`
+	MaxResponseBytes     *int64 `yaml:"max_response_bytes"`
+}
+
+// SignalsConfig 是测试信号的容量上限（POST /_test/signals/{name}.json）。
+type SignalsConfig struct {
+	MaxNames *int64 `yaml:"max_names"`
 }
 
 // TransportConfig 是 HTTP 传输层配置。
@@ -59,6 +73,11 @@ type ResolvedServer struct {
 	CaptureCapacity      int64
 	CaptureMaxBodyBytes  int64
 	CaptureMaxTotalBytes int64
+	// 事件注入与测试信号的容量上限（inject.* / signals.*）。
+	InjectMaxQueues            int64
+	InjectMaxResponsesPerQueue int64
+	InjectMaxResponseBytes     int64
+	SignalsMaxNames            int64
 	// ScriptConfig 是剧本 config 的服务级默认值（已补内置默认值）。
 	ScriptConfig ScriptDefaults
 }
@@ -126,6 +145,11 @@ func (s *ServerConfig) Resolve() (*ResolvedServer, error) {
 		CaptureCapacity:      constants.DefaultCaptureCapacity,
 		CaptureMaxBodyBytes:  constants.DefaultCaptureMaxBodyBytes,
 		CaptureMaxTotalBytes: constants.DefaultCaptureMaxTotalBytes,
+
+		InjectMaxQueues:            constants.DefaultInjectMaxQueues,
+		InjectMaxResponsesPerQueue: constants.DefaultInjectMaxResponsesPerQueue,
+		InjectMaxResponseBytes:     constants.DefaultInjectMaxResponseBytes,
+		SignalsMaxNames:            constants.DefaultSignalsMaxNames,
 	}
 
 	if t := s.Transport; t != nil && t.ReadHeaderTimeout != nil {
@@ -176,6 +200,36 @@ func (s *ServerConfig) Resolve() (*ResolvedServer, error) {
 			}
 			resolved.CaptureMaxTotalBytes = *c.MaxTotalBytes
 		}
+	}
+
+	if i := s.Inject; i != nil {
+		if i.MaxQueues != nil {
+			if *i.MaxQueues <= 0 {
+				return nil, fieldErr(fmt.Sprintf("inject.max_queues must be a positive integer, got %d", *i.MaxQueues), "inject", "max_queues")
+			}
+			resolved.InjectMaxQueues = *i.MaxQueues
+		}
+		if i.MaxResponsesPerQueue != nil {
+			if *i.MaxResponsesPerQueue <= 0 {
+				return nil, fieldErr(fmt.Sprintf("inject.max_responses_per_queue must be a positive integer, got %d", *i.MaxResponsesPerQueue),
+					"inject", "max_responses_per_queue")
+			}
+			resolved.InjectMaxResponsesPerQueue = *i.MaxResponsesPerQueue
+		}
+		if i.MaxResponseBytes != nil {
+			if *i.MaxResponseBytes <= 0 {
+				return nil, fieldErr(fmt.Sprintf("inject.max_response_bytes must be a positive integer, got %d", *i.MaxResponseBytes),
+					"inject", "max_response_bytes")
+			}
+			resolved.InjectMaxResponseBytes = *i.MaxResponseBytes
+		}
+	}
+	if s.Signals != nil && s.Signals.MaxNames != nil {
+		if *s.Signals.MaxNames <= 0 {
+			return nil, fieldErr(fmt.Sprintf("signals.max_names must be a positive integer, got %d", *s.Signals.MaxNames),
+				"signals", "max_names")
+		}
+		resolved.SignalsMaxNames = *s.Signals.MaxNames
 	}
 
 	if err := ValidateScriptConfig(s.Config); err != nil {

@@ -109,8 +109,12 @@ config 使用一层字段，不再嵌套 request 或 response。assert 中不会
 | capture.capacity | 内存 capture 最大记录数 |
 | capture.max_body_bytes | capture 保存的单个请求 body 上限 |
 | capture.max_total_bytes | capture 窗口保存的 body、headers 和诊断预览总字节上限 |
+| inject.max_queues | 注入队列（按 script id 分）的最大数量，默认 64 |
+| inject.max_responses_per_queue | 单个 script id 的注入队列最大待消费条数，默认 64 |
+| inject.max_response_bytes | 单条注入响应（编译后的 JSON）最大字节数，默认 1048576（1 MiB） |
+| signals.max_names | 有排队 payload 的信号名最大数量，默认 64 |
 
-server.yaml 只有整数 `version: 1` 必填。其他字段省略时使用 [示例 server.yaml](../design/2026-11-17-configurable-go-mock-server/examples/server.yaml) 中的值；scripts_dir 默认相对于 server.yaml 的 `scripts`。所有 max/capacity 字段必须为正整数，只有 capture.max_body_bytes 可以为 0（表示不保存请求 body）。read_header_timeout 和 shutdown_timeout 必须是非负 duration；0s 分别表示关闭请求头读取超时和不等待活动请求退出。
+server.yaml 只有整数 `version: 1` 必填。其他字段省略时使用 [示例 server.yaml](../design/2026-11-17-configurable-go-mock-server/examples/server.yaml) 中的值；scripts_dir 默认相对于 server.yaml 的 `scripts`。所有 max/capacity 字段必须为正整数，只有 capture.max_body_bytes 可以为 0（表示不保存请求 body）。`inject` 与 `signals` 两段可整体省略，省略时三个 inject 字段与 `signals.max_names` 各自取默认值（64 / 64 / 1048576 / 64）；写了就必须是正整数。它们只限制管理接口写入的量（见 §12），超限时接口返回 409 `mock_inject_limit_exceeded` / `mock_signal_limit_exceeded`，不静默丢；对剧本请求本身没有任何影响。read_header_timeout 和 shutdown_timeout 必须是非负 duration；0s 分别表示关闭请求头读取超时和不等待活动请求退出。
 
 剧本 URL 固定由 id 和协议生成，不提供可配置 URL prefix。config 的字段回退顺序是：剧本顶层 config → server.config → 内置默认值；其他 server.yaml 结构不能在剧本中覆盖。
 
@@ -539,6 +543,7 @@ rounds:
 - 省略 `regex` 时直接取该 key 的原始值（此时**不得**写 `vars` / `group`）；原值是什么类型就保留什么类型（数字仍是数字、对象仍是对象）；
 - 可用位置：`content`、`reasoning`、`tool_calls[].arguments`（任意嵌套层级）、`error.message`、`error.param`；**`config.usage` 不支持**（那里只接受数字或系统 key 引用）；
 - 默认值只写在**使用处**：`{ var: room, default: general }`；取不到（整条正则不匹配、或可选组未参与匹配）且没写默认值 ⇒ 明确报错，点名变量、来源 key、正则；
+- `{ var: room }` 可以再带一个 `path`（JSONPath）取变量值的子字段：`{ var: gate, path: $.job_id }`，详见 §7.4；
 - 捕获在该 round 的 `input.assert` **之后**执行，每次命中都执行，不受 `assert_scope` 影响；
 - 变量只在**本次请求内**有效，不跨请求、不跨 round。
 
@@ -557,6 +562,17 @@ rounds:
 
 `{ var: room }` 与 `{ key: request.json_body, path: $.room }` 走同一套「值引用」形态，区别只在数据来源：前者来自本轮捕获，后者直接读请求。
 两者的类型口径一致：文本类字段（`content` / `reasoning` / `error.message` / `error.param`）要求字符串，非字符串会报错而不是隐式转成字符串。
+
+### 7.4 `path` 子句：从变量值里取子字段
+
+`{ var: gate, path: $.job_id }` —— 在 `{var: …}` 上加一个可选 `path`（JSONPath，语法与 `{key: …, path: …}` 的 system key 引用完全相同）：
+
+- 不带 `path`：整份变量值，**保留原始类型**（object / array / string / number / bool 原样）；
+- 带 `path`：取子字段，**同样保留原始类型**（YAML/JSON 里的 7 就是 JSON 数字 7，能满足工具参数 `type: integer` 的校验，不从文本里猜）；
+- 可用位置与不带 `path` 的 `{var: …}` 一致：`content` / `reasoning` / `tool_calls[].arguments`（任意嵌套层级）/ `error.message` / `error.param`；`config.usage` 仍不支持；
+- 解析顺序：**变量没绑定**（含 payload 为 `null` 因而没绑定）或 **`path` 未命中**，这两种才算「取不到」——写了 `default` 就用 `default`；没写 `default` ⇒ `mock_output_prepare_error`，带 `path` 时报 `variable "gate" has no value at path $.job_id and no default`，不给 `path` 时沿用 `capture variable "gate" is not present in this request and has no default`；
+- `path` **命中但该处的值本身是 `null`** 时按原样返回 `null`（**不算**取不到，`default` 不生效）——与 `{key: …, path: …}` 读请求时的口径一致（null 是一个值，不是缺失）；
+- 加载期校验：`path` 语法非法会让剧本加载失败（`variable reference "gate": path: …`）；`{var: …}` 仍**不接受** `field` / `mode`（报错 `variable reference "…" does not accept field/mode`）。
 
 ## 8. 在 Round 内匹配 Output
 
@@ -730,6 +746,47 @@ error 字段：
 
 steps 字段可以省略。普通响应省略该字段时，框架使用默认完整响应；显式提供后完全替代默认过程。所有 op、字段、状态机和协议映射只在 [Output Steps 专项设计](../design/2026-11-17-configurable-go-mock-server/output_steps_design.md) 中定义，本参考不重复展开。
 
+### 9.5 `wait` 步等信号：`wait.signal`
+
+`wait` 步除了等时间（`duration`），还可以**等测试发来的一个命名信号**（见 §12 的 `/_test/signals/{name}.json`）：
+
+```yaml
+steps:
+  - op: wait
+    signal: gate_alice      # 等这个信号（名字规则见下）
+    payload: gate           # 可选：把本次 payload 绑定成变量（整份，保留类型）
+    timeout: 10s            # 可选：有界等待；不写 = 无限等
+    on_timeout: continue    # 可选：continue（默认）/ abort / error
+  - {op: send, source: output}
+  - {op: end, mode: normal}
+```
+
+| 写法 | 语义 | 加载期约束 |
+|---|---|---|
+| `wait: {duration: 100ms}` | 定时（既有） | 不变 |
+| `wait: {duration: infinite}` | 挂到客户端取消/服务关闭（既有） | 必须末步 |
+| `wait: {signal: X}` | 挂到信号 | **等同 infinite ⇒ 必须末步**，且不能写 `timeout` |
+| `wait: {signal: X, timeout: 10s}` | 等信号，超时按 `on_timeout` | 有界 ⇒ 不要求末步 |
+| `wait: {signal: X, duration: …}` | — | **互斥**，加载期报错 |
+| `payload` / `timeout` / `on_timeout` 但不写 `signal` | — | 加载期报错 |
+
+规则：
+
+- **信号名**：`^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`（与 `/_test/signals/{name}.json` 同一条规则）。不存在的名字在 raise 时自动创建；
+- **`payload: 变量名`**：把本次消费到的 payload 绑定成请求级变量（不跨请求）。名字规则同 capture 变量（`^[A-Za-z_][A-Za-z0-9_]*$`）；与本 round 的 `input.capture` 变量同名 ⇒ 加载期报错（`wait.payload "…" collides with a capture variable of the same round`），同一个 round 里两个 wait 绑同一个名字同样报错；
+  - payload 为 `null`（raise 时没带 payload）⇒ **不绑定变量**：引用处写了 `default` 用 `default`，否则 `mock_output_prepare_error`；
+  - 用法与 capture 变量完全一致，含 §7.4 的 `{var: gate, path: $.job_id}`；
+- **时序（重要）**：output 的字段值在**首个 `send` 之前**就已求值完毕。因此：
+  - 带 `payload` 的 `wait.signal`、以及 `on_timeout` 为 `abort`/`error` 的 `wait.signal`，**必须出现在所有 `send` 之前**（否则加载期报错，提示把该步骤提前）；
+  - 开头的这些 signal 等待在求值之前执行，payload 才可能被 `{var: …}` 读到；写在这些步骤之后（`send` 之后）的 signal 等待照常工作，但只影响时序，其 payload 不再影响已求值的响应；
+- **`on_timeout`**（默认 `continue`，写了 `timeout` 才能写）：
+  - `continue`：超时后当作「没等到」，继续执行后面的步骤；
+  - `abort`：超时后直接断开连接，不再写任何字节（不写响应、不跑后续步骤）；
+  - `error`：超时后以 `mock_wait_timeout`（HTTP 504）结束本次请求；
+  - `abort` / `error` 只能用在首个 `send` 之前的 wait（见上，响应一旦开始写就无法回头）；
+- 等待期间仍占用 `runtime.max_active_requests` 与该剧本的 `active_requests`；客户端取消或服务关闭照既有路径退出（记录里是 `client_cancel`）；
+- **可观测**：请求记录里增加 `waited_signal`（等了哪个信号、等了多久、是否超时），steps 诊断里 signal 等待项带 `signal` / `waited_ms` / `timed_out`（见 §11.1）。
+
 ## 10. 组合示例：重试后进入下一 Round
 
 下面的剧本同时使用 request.count 和 request.output_count：第 1 次请求返回 503；客户端重试同一初始请求时仍在第 1 个 round，但 request.count 已变为 2，因此返回工具调用；客户端带回工具结果后，request.output_count 变为 1，进入第 2 个 round。
@@ -791,9 +848,11 @@ rounds:
 |---|---|
 | `output_count` | 请求携带的历史模型输出轮数（0 起），决定命中哪个 round |
 | `round_def` | 命中的是第几条 round 配置（1 起，从 0 数的配置下标 + 1） |
-| `matched_by` | `range`（按显式区间命中）/ `default`（兜底）/ `unmatched`（未命中） |
-| `round_index` | 历史字段，含义为「第几条 round 配置」，保留兼容；**不再等于 `output_count + 1`** |
+| `matched_by` | `range`（按显式区间命中）/ `default`（兜底）/ `unmatched`（未命中）/ `inject`（命中注入队列，§12） |
+| `round_index` | 历史字段，含义为「第几条 round 配置」，保留兼容；**不再等于 `output_count + 1`**；命中注入（`matched_by: "inject"`）时为 `null`（没有走 round 定位） |
 | `vars` | 本次请求捕获到的变量，原样输出（不进响应体） |
+| `injected` | 仅命中注入时出现：`{"script_id": "…", "index": N}`（`index` 是该条注入响应在进程内的单调序号，即 `output_index`） |
+| `waited_signal` | 本次请求等过的信号列表（按等待顺序）：`[{"name":"gate_alice","waited_ms":12,"timed_out":false}]`；没等过则字段省略 |
 
 ### 11.2 常见错误码
 
@@ -805,3 +864,72 @@ rounds:
 | `mock_output_prepare_error` | 输出字段求值失败，例如 `{var: room}` 取不到值且没写 `default` |
 | `mock_output_count_unavailable` | 请求无法推导历史输出轮数（如只带 `previous_response_id` 的 Responses 请求） |
 | `mock_script_not_found` | URL 里的剧本 id 不存在（注意：路径形如 `/mock/<script-id>/v1/chat/completions`） |
+| `mock_wait_timeout` | `wait.signal` 写了 `on_timeout: error` 且等到超时（HTTP 504） |
+| `mock_inject_invalid` | 注入的响应不合法（不是 output 结构、写了 `when`、字段/引用/等待步骤的静态校验没过等），push 时当场返回 400，不静默丢弃 |
+| `mock_inject_limit_exceeded` | 超过 `inject.max_queues` / `inject.max_responses_per_queue` / `inject.max_response_bytes`，或 inject 请求体本身超过这两个值的乘积（409），整批拒绝、已排队的不受影响 |
+| `mock_signal_invalid` | 信号名不合法（400） |
+| `mock_signal_limit_exceeded` | 需要新信号名时超过 `signals.max_names`，或 signal 请求体超过 1 MiB（409） |
+
+## 12. 测试控制接口：inject 与 signal
+
+两个原语都只走管理接口写入，剧本里不用声明任何东西。它们的状态是**进程级**、进程内重启即清空，没有 TTL；夹具收尾统一用 `POST /_test/runtime/reset.json` 全清。
+
+### 12.1 inject：给某个剧本预置响应
+
+```jsonc
+POST /_test/inject.json
+{
+  "script_id": "alice_private_case",     // 必填：只指定剧本，不做 match、不排队列名、不设优先级
+  "responses": [                          // 一个或多个，按顺序出队；每个都是「剧本 output」的形状
+    {"tool_calls": [{"name": "send_chat_msg",
+                     "arguments": {"room_name": "alice_private", "msg": "固定回复"}}]}
+  ]
+}
+→ 200 {"script_id":"alice_private_case","pending":1}
+```
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/_test/inject.json` | 追加到该 script id 的注入队列，返回 `{"script_id","pending"}` |
+| GET | `/_test/inject.json` | `{"queues":{"<script_id>":{"pending":N}}}`（空队列不列出） |
+| DELETE | `/_test/inject.json?script_id=…` | 清空该 script id 的注入队列，返回 `{"script_id","cleared":N,"pending":0}` |
+
+规则：
+
+1. **优先级**：该剧本收到的请求先看注入队列——非空 ⇒ 出队一条并返回（**不做 round 定位、不跑 assert/capture**；记录的 `matched_by` 是 `inject`、`output_index` 是该条注入响应的序号、`request.count` 照常递增）；空 ⇒ 完全按现有 round 走。**不注入就零影响**，现有语义一字未改。
+2. `responses` 就是剧本 output 的形状（`content` / `reasoning` / `tool_calls` / `error` / `config` / `steps`），**push 时**就走与剧本相同的编译与静态校验：不合法当场 400 `mock_inject_invalid`（整批不入队），`when` 不允许（注入不看条件）。注入响应可以引用自己在 `steps` 里的 `wait.payload` 变量，但**不能引用 capture 变量**（没有 round，也就没有 capture）。
+3. 并发安全：FIFO 出队（加锁），一条请求只消费一条；队列空了自动从注册表移除。
+4. **已知取舍**：按 script id 全局出队 —— 同一个剧本同时服务多房间/多 agent 时，注入响应会被「下一个到达的请求」拿走。用注入的用例请**独占一个 script id**（想按房间隔离就多配一个剧本文件）。
+5. 容量上限来自 server.yaml 的 `inject.*`（§2.2），超限 409 `mock_inject_limit_exceeded`，整批拒绝。
+6. `script_id` 必须是**已加载的剧本 id**（空或未注册都返回 400 `mock_inject_invalid`，未注册时报 `script "<id>" is not registered`）——写错 id 不会安静入队。
+7. **请求体上限**：`POST /_test/inject.json` 的整个 body 上限是 `max_responses_per_queue × max_response_bytes` 再加 4 KiB 外壳余量（不低于 64 KiB），所以任何「条数与单条大小都不超容量上限」的 push 都能被完整读入；超过该上限返回 409 `mock_inject_limit_exceeded`（`inject request body exceeds N bytes`），**不会**被截断成 `mock_invalid_json`。单条响应超过 `max_response_bytes` 同样是 409，信息里给该条的 `index` 与字节数。
+
+### 12.2 signal：带 payload 的命名事件
+
+```jsonc
+POST /_test/signals/gate_alice.json
+{ "payload": {"job_id": 7, "room": "alice_private"} }   // payload 可省，省略即 null；任意 JSON
+→ 200 {"name":"gate_alice","pending":1}
+```
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/_test/signals/{name}.json` | 追加一次「发生」（携带 payload），返回 `{"name","pending"}` |
+| GET | `/_test/signals.json` | `{"signals":{"gate_alice":{"pending":1}}}`（有等待者但没排队 payload 的名字 `pending` 为 0） |
+| DELETE | `/_test/signals/{name}.json` | 清空该信号的待消费（含 payload），返回 `{"name","cleared":N,"pending":0}` |
+
+规则：
+
+- 每个名字维护一个**待消费列表**（FIFO，元素 = 一次 raise 的 payload，可为 null）；`wait` 消费队头一个；
+- **允许先 raise 后 wait**（先到先存），测试不必和请求赛跑；有等待者时直接投递给队头等待者，不入队；
+- 名字规则 `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`，非法 400 `mock_signal_invalid`；不存在的名字在 raise 时自动创建；
+- `signals.max_names` 限制的是**有排队 payload 的信号名个数**：已知名字再 raise、或者只等待不 raise 都不占名额；超限 409 `mock_signal_limit_exceeded`；
+- **请求体上限 1 MiB**（信号 payload 没有配置项，固定上限）：超过返回 409 `mock_signal_limit_exceeded`（`signal body exceeds N bytes`），不会截断成 `mock_invalid_json`。
+
+### 12.3 全清
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/_test/runtime/reset.json` | 一次清空所有注入队列与所有信号的待消费，返回 `{"cleared":{"inject_queues":N,"inject_responses":N,"signal_names":N,"pending_signals":N}}` |
+
+（`inject_queues` / `inject_responses` 是清掉的队列数与响应条数；`signal_names` / `pending_signals` 是清掉的信号名数与排队 payload 数。等待中的请求不会被 reset 唤醒，它们仍等各自的信号直至超时或客户端取消。）

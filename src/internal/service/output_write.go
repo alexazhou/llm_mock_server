@@ -23,6 +23,8 @@ const (
 	opWrite
 	// opAbort 用 Hijack + SetLinger(0) 强制断连（TCP RST）。
 	opAbort
+	// opWaitSignal 等一个测试信号（wait.signal 的写入阶段形态）。
+	opWaitSignal
 )
 
 // writeOp 是规划出的一步传输操作。
@@ -31,6 +33,10 @@ type writeOp struct {
 	data     []byte
 	duration time.Duration
 	infinite bool
+	// signal / timeout / hasTimeout 只用于 opWaitSignal。
+	signal     string
+	timeout    time.Duration
+	hasTimeout bool
 }
 
 // WriteOutcome 是一次响应的传输结果：实际写入的字节数、是否按 end.mode=abort
@@ -41,6 +47,8 @@ type WriteOutcome struct {
 	Err     error
 	// Steps 是 steps 执行诊断（流式按 step，非流式按展开后的传输操作）。
 	Steps []any
+	// WaitedSignals 是本请求执行过的 wait.signal 记录（前导等待 + 写入阶段等待）。
+	WaitedSignals []WaitedSignalRecord
 }
 
 // errAborted 是 end.mode=abort 的内部哨兵：断连是剧本的正常结果，不是写失败。
@@ -49,12 +57,25 @@ var errAborted = errors.New("connection aborted by script")
 // WriteOutput 执行 prepared output 的传输，返回实际写入字节与断连/失败信息。
 // 返回后调用方不得再写响应；响应头可能已提交。
 func WriteOutput(w http.ResponseWriter, r *http.Request, prepared *PreparedOutput) WriteOutcome {
-	writer := &responseWriter{w: w, status: prepared.Status, headers: prepared.Headers, flush: prepared.Flush}
+	writer := &responseWriter{w: w, status: prepared.Status, headers: prepared.Headers, flush: prepared.Flush, signals: prepared.Signals}
 	if flusher, ok := w.(http.Flusher); ok {
 		writer.flusher = flusher
 	}
-	err := writer.run(r.Context(), prepared)
-	outcome := WriteOutcome{Written: writer.written, Steps: writer.steps}
+	var err error
+	if prepared.PreWait != nil && prepared.PreWait.Abort {
+		// 前导 signal 等待超时且 on_timeout: abort：不写任何字节，直接断连。
+		err = writer.abortConnection()
+	} else {
+		err = writer.run(r.Context(), prepared)
+	}
+	outcome := WriteOutcome{Written: writer.written}
+	if prepared.PreWait != nil {
+		// 前导等待的 steps 诊断随这里合并；它们的 waited_signal 记录已由 prepare 阶段
+		// 直接写进 capture（那条路径不经过 WriteOutput）。
+		outcome.Steps = append(outcome.Steps, prepared.PreWait.Steps...)
+	}
+	outcome.Steps = append(outcome.Steps, writer.steps...)
+	outcome.WaitedSignals = writer.waited
 	if errors.Is(err, errAborted) {
 		outcome.Aborted = true
 		return outcome
@@ -73,6 +94,12 @@ type responseWriter struct {
 	committed bool
 	written   int64
 	steps     []any
+	// signals 用于写入阶段的 wait.signal；nil 表示不可用（只会在单元测试里出现）。
+	signals *SignalStore
+	// waited 记录写入阶段执行过的 wait.signal。
+	waited []WaitedSignalRecord
+	// lastWait 保存最近一次等待结果，供 recordOp / recordStep 写步骤诊断。
+	lastWait awaitResult
 }
 
 // run 规划并执行传输操作。
@@ -113,6 +140,8 @@ func (w *responseWriter) runOp(ctx context.Context, op writeOp) error {
 	switch op.kind {
 	case opSleep:
 		return sleep(ctx, op)
+	case opWaitSignal:
+		return w.waitSignal(ctx, op.signal, op.timeout, op.hasTimeout)
 	case opAbort:
 		return w.abortConnection()
 	case opCommit:
@@ -131,6 +160,26 @@ func (w *responseWriter) runOp(ctx context.Context, op writeOp) error {
 	return nil
 }
 
+// waitSignal 执行一次写入阶段的 wait.signal。加载期已保证 abort/error 只出现在
+// 前导等待上，所以这里只需处理 continue：超时即继续，ctx 结束则按客户端取消返回。
+func (w *responseWriter) waitSignal(ctx context.Context, name string, timeout time.Duration, hasTimeout bool) error {
+	if w.signals == nil {
+		return errors.New("signal store is not available")
+	}
+	payload, timedOut, waited, ok := w.signals.Await(ctx, name, timeout, hasTimeout)
+	w.lastWait = awaitResult{payload: payload, timedOut: timedOut, waited: waited}
+	if !ok {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return errors.New("signal wait aborted")
+	}
+	w.waited = append(w.waited, WaitedSignalRecord{
+		Name: name, WaitedMs: waited.Milliseconds(), TimedOut: timedOut,
+	})
+	return nil
+}
+
 // recordOp 把非流式传输操作的执行结果追加到步骤诊断。
 func (w *responseWriter) recordOp(index int, op writeOp, start time.Time, before int64, err error) {
 	entry := map[string]any{
@@ -144,6 +193,11 @@ func (w *responseWriter) recordOp(index int, op writeOp, start time.Time, before
 		if op.infinite {
 			entry["infinite"] = true
 		}
+	case opWaitSignal:
+		entry["op"] = "wait"
+		entry["signal"] = op.signal
+		entry["waited_ms"] = w.lastWait.waited.Milliseconds()
+		entry["timed_out"] = w.lastWait.timedOut
 	case opAbort:
 		entry["op"] = "abort"
 	case opCommit:
@@ -195,6 +249,9 @@ func (w *responseWriter) runStream(ctx context.Context, prepared *PreparedOutput
 func (w *responseWriter) runStreamStep(ctx context.Context, prepared *PreparedOutput, writer *streamWriter, geometry streamGeometry, step *CompiledStep) error {
 	switch step.Op {
 	case OpWait:
+		if step.Signal != "" {
+			return w.waitSignal(ctx, step.Signal, time.Duration(step.Timeout), step.HasTimeout)
+		}
 		return sleep(ctx, writeOp{kind: opSleep, duration: time.Duration(step.Duration), infinite: step.Infinite})
 	case OpEnd:
 		if step.Mode == EndModeAbort {
@@ -253,6 +310,11 @@ func (w *responseWriter) recordStep(step *CompiledStep, start time.Time, before 
 	}
 	if step.Target != nil {
 		entry["target"] = step.Target.Raw
+	}
+	if step.Op == OpWait && step.Signal != "" {
+		entry["signal"] = step.Signal
+		entry["waited_ms"] = w.lastWait.waited.Milliseconds()
+		entry["timed_out"] = w.lastWait.timedOut
 	}
 	switch {
 	case errors.Is(err, errAborted):
@@ -355,6 +417,11 @@ func planNonStream(prepared *PreparedOutput) ([]writeOp, error) {
 		step := &prepared.Steps[i]
 		switch step.Op {
 		case OpWait:
+			if step.Signal != "" {
+				ops = append(ops, writeOp{kind: opWaitSignal, signal: step.Signal,
+					timeout: time.Duration(step.Timeout), hasTimeout: step.HasTimeout})
+				continue
+			}
 			ops = append(ops, writeOp{kind: opSleep, duration: time.Duration(step.Duration), infinite: step.Infinite})
 		case OpEnd:
 			if step.Mode == EndModeAbort {

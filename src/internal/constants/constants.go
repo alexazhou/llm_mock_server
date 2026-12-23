@@ -76,6 +76,25 @@ const (
 	UsageModeOmit = "omit"
 )
 
+// 注入（inject）与信号（signal）的运行期容量默认值（server.yaml 的 inject.* /
+// signals.* 省略时使用）。
+const (
+	DefaultInjectMaxQueues            int64 = 64
+	DefaultInjectMaxResponsesPerQueue int64 = 64
+	DefaultInjectMaxResponseBytes     int64 = 1048576
+	DefaultSignalsMaxNames            int64 = 64
+)
+
+// SignalNamePattern 是 signal 名（管理接口路径与 wait.signal）的合法形态。
+const SignalNamePattern = `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`
+
+// wait.signal 超时后的处理方式。
+const (
+	WaitTimeoutContinue = "continue"
+	WaitTimeoutAbort    = "abort"
+	WaitTimeoutError    = "error"
+)
+
 // 进程退出码。
 const (
 	ExitOK          = 0
