@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 
@@ -17,8 +19,36 @@ import (
 // 业务逻辑在 service.Admin；这里只做方法校验、请求体解码与 JSON 编码。
 // 管理接口不占用 max_active_requests，也不参与任何剧本的 request.count。
 
-// adminBodyLimit 是管理接口请求体上限：只有 verify 与批量 reset 需要请求体。
+// adminBodyLimit 是普通管理接口（verify、批量 reset 等）的请求体上限：
+// 这些接口的请求体只有 id 列表之类的短内容，64 KiB 足够。
 const adminBodyLimit = 64 << 10
+
+// signalBodyLimit 是 `POST /_test/signals/{name}.json` 的请求体上限。信号的 payload
+// 是任意 JSON、且没有配置项可调（server.yaml 只有 signals.max_names），所以这里固定
+// 1 MiB：足够放下一份测试数据，又不会让队列吃无界内存（最多 max_names 份）。
+const signalBodyLimit = 1 << 20
+
+// injectBodyOverhead 是 POST /_test/inject.json 请求体里 responses 之外的 JSON 外壳
+// （script_id、数组括号与逗号）的余量。
+const injectBodyOverhead = 4 << 10
+
+// injectBodyLimit 给出 inject push 的请求体上限：一次 push 最多能装的就是
+// max_responses_per_queue 条、每条不超过 max_response_bytes，再加上 JSON 外壳。
+// 这样任何「合法且不超过容量上限」的 push 都能被完整读入，不会出现请求体先被截断、
+// 用户却看到 invalid JSON 的情况；真正超限时报的是容量类错误（409）。
+func injectBodyLimit(maxPerQueue int, maxResponseBytes int64) int64 {
+	if maxPerQueue <= 0 || maxResponseBytes <= 0 {
+		return adminBodyLimit
+	}
+	if int64(maxPerQueue) > (math.MaxInt64-injectBodyOverhead)/maxResponseBytes {
+		return math.MaxInt64
+	}
+	limit := int64(maxPerQueue)*maxResponseBytes + injectBodyOverhead
+	if limit < adminBodyLimit {
+		return adminBodyLimit
+	}
+	return limit
+}
 
 // HealthPath 是就绪探测路径（F 阶段会用它做子进程就绪判断）。
 const HealthPath = "/health.json"
@@ -119,7 +149,17 @@ func handleInject(admin *service.Admin) http.HandlerFunc {
 			writeJSON(w, http.StatusOK, admin.InjectQueues())
 		case http.MethodPost:
 			var body injectRequest
-			if ferr := decodeAdminBody(w, r, &body); ferr != nil {
+			_, maxPerQueue, maxResponseBytes := admin.Inject.Limits()
+			limit := injectBodyLimit(maxPerQueue, maxResponseBytes)
+			overflow := func(size int64) *model.FrameworkError {
+				ferr := model.NewFrameworkError(model.CodeInjectLimitExceeded,
+					fmt.Sprintf("inject request body exceeds %d bytes (max_responses_per_queue × max_response_bytes); push fewer or smaller responses",
+						limit))
+				ferr.WithDetails("max_responses_per_queue", maxPerQueue)
+				ferr.WithDetails("max_response_bytes", maxResponseBytes)
+				return ferr
+			}
+			if ferr := decodeAdminBodyUpTo(r, &body, limit, overflow); ferr != nil {
 				writeError(w, ferr)
 				return
 			}
@@ -164,7 +204,14 @@ func handleSignal(admin *service.Admin) http.HandlerFunc {
 		switch r.Method {
 		case http.MethodPost:
 			var body signalRequest
-			if ferr := decodeAdminBody(w, r, &body); ferr != nil {
+			overflow := func(size int64) *model.FrameworkError {
+				ferr := model.NewFrameworkError(model.CodeSignalLimitExceeded,
+					fmt.Sprintf("signal body exceeds %d bytes", signalBodyLimit))
+				ferr.WithDetails("signal", name)
+				ferr.WithDetails("max_body_bytes", signalBodyLimit)
+				return ferr
+			}
+			if ferr := decodeAdminBodyUpTo(r, &body, signalBodyLimit, overflow); ferr != nil {
 				writeError(w, ferr)
 				return
 			}
@@ -283,14 +330,31 @@ func allowMethod(w http.ResponseWriter, r *http.Request, method string) bool {
 
 // decodeAdminBody 严格解码管理接口的 JSON 请求体；空 body 视为全默认值。
 func decodeAdminBody(w http.ResponseWriter, r *http.Request, target any) *model.FrameworkError {
-	decoder := json.NewDecoder(io.LimitReader(r.Body, adminBodyLimit))
+	return decodeAdminBodyUpTo(r, target, adminBodyLimit, nil)
+}
+
+// decodeAdminBodyUpTo 在上限以内严格解码请求体。超过上限时用 overflow 构造错误
+// （传 nil 则报 invalid_json）；请求体先整块读进来再解码，避免流式解码在截断处
+// 抛出「unexpected EOF」这类误导性报错。空 body 视为全默认值。
+func decodeAdminBodyUpTo(r *http.Request, target any, limit int64, overflow func(int64) *model.FrameworkError) *model.FrameworkError {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return model.NewFrameworkError(model.CodeInvalidJSON, "invalid admin request body: "+err.Error())
+	}
+	if int64(len(raw)) > limit {
+		if overflow != nil {
+			return overflow(limit)
+		}
+		return model.NewFrameworkError(model.CodeInvalidJSON,
+			fmt.Sprintf("invalid admin request body: exceeds %d bytes", limit))
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(target); err != nil {
 		if errors.Is(err, io.EOF) {
 			return nil
 		}
-		ferr := model.NewFrameworkError(model.CodeInvalidJSON, "invalid admin request body: "+err.Error())
-		return ferr
+		return model.NewFrameworkError(model.CodeInvalidJSON, "invalid admin request body: "+err.Error())
 	}
 	return nil
 }

@@ -570,7 +570,8 @@ rounds:
 - 不带 `path`：整份变量值，**保留原始类型**（object / array / string / number / bool 原样）；
 - 带 `path`：取子字段，**同样保留原始类型**（YAML/JSON 里的 7 就是 JSON 数字 7，能满足工具参数 `type: integer` 的校验，不从文本里猜）；
 - 可用位置与不带 `path` 的 `{var: …}` 一致：`content` / `reasoning` / `tool_calls[].arguments`（任意嵌套层级）/ `error.message` / `error.param`；`config.usage` 仍不支持；
-- 解析顺序：变量没绑定、值为 `null`、`path` 未命中或命中值为 `null`，四者都算「取不到」——写了 `default` 就用 `default`；没写 `default` ⇒ `mock_output_prepare_error`，带 `path` 时报 `variable "gate" has no value at path $.job_id and no default`，不带 `path` 时沿用 `capture variable "gate" is not present in this request and has no default`；
+- 解析顺序：**变量没绑定**（含 payload 为 `null` 因而没绑定）或 **`path` 未命中**，这两种才算「取不到」——写了 `default` 就用 `default`；没写 `default` ⇒ `mock_output_prepare_error`，带 `path` 时报 `variable "gate" has no value at path $.job_id and no default`，不给 `path` 时沿用 `capture variable "gate" is not present in this request and has no default`；
+- `path` **命中但该处的值本身是 `null`** 时按原样返回 `null`（**不算**取不到，`default` 不生效）——与 `{key: …, path: …}` 读请求时的口径一致（null 是一个值，不是缺失）；
 - 加载期校验：`path` 语法非法会让剧本加载失败（`variable reference "gate": path: …`）；`{var: …}` 仍**不接受** `field` / `mode`（报错 `variable reference "…" does not accept field/mode`）。
 
 ## 8. 在 Round 内匹配 Output
@@ -848,7 +849,7 @@ rounds:
 | `output_count` | 请求携带的历史模型输出轮数（0 起），决定命中哪个 round |
 | `round_def` | 命中的是第几条 round 配置（1 起，从 0 数的配置下标 + 1） |
 | `matched_by` | `range`（按显式区间命中）/ `default`（兜底）/ `unmatched`（未命中）/ `inject`（命中注入队列，§12） |
-| `round_index` | 历史字段，含义为「第几条 round 配置」，保留兼容；**不再等于 `output_count + 1`**；命中注入时不设置（为 0） |
+| `round_index` | 历史字段，含义为「第几条 round 配置」，保留兼容；**不再等于 `output_count + 1`**；命中注入（`matched_by: "inject"`）时为 `null`（没有走 round 定位） |
 | `vars` | 本次请求捕获到的变量，原样输出（不进响应体） |
 | `injected` | 仅命中注入时出现：`{"script_id": "…", "index": N}`（`index` 是该条注入响应在进程内的单调序号，即 `output_index`） |
 | `waited_signal` | 本次请求等过的信号列表（按等待顺序）：`[{"name":"gate_alice","waited_ms":12,"timed_out":false}]`；没等过则字段省略 |
@@ -865,9 +866,9 @@ rounds:
 | `mock_script_not_found` | URL 里的剧本 id 不存在（注意：路径形如 `/mock/<script-id>/v1/chat/completions`） |
 | `mock_wait_timeout` | `wait.signal` 写了 `on_timeout: error` 且等到超时（HTTP 504） |
 | `mock_inject_invalid` | 注入的响应不合法（不是 output 结构、写了 `when`、字段/引用/等待步骤的静态校验没过等），push 时当场返回 400，不静默丢弃 |
-| `mock_inject_limit_exceeded` | 超过 `inject.max_queues` / `inject.max_responses_per_queue` / `inject.max_response_bytes`（409），整批拒绝、已排队的不受影响 |
+| `mock_inject_limit_exceeded` | 超过 `inject.max_queues` / `inject.max_responses_per_queue` / `inject.max_response_bytes`，或 inject 请求体本身超过这两个值的乘积（409），整批拒绝、已排队的不受影响 |
 | `mock_signal_invalid` | 信号名不合法（400） |
-| `mock_signal_limit_exceeded` | 需要新信号名时超过 `signals.max_names`（409） |
+| `mock_signal_limit_exceeded` | 需要新信号名时超过 `signals.max_names`，或 signal 请求体超过 1 MiB（409） |
 
 ## 12. 测试控制接口：inject 与 signal
 
@@ -900,7 +901,8 @@ POST /_test/inject.json
 3. 并发安全：FIFO 出队（加锁），一条请求只消费一条；队列空了自动从注册表移除。
 4. **已知取舍**：按 script id 全局出队 —— 同一个剧本同时服务多房间/多 agent 时，注入响应会被「下一个到达的请求」拿走。用注入的用例请**独占一个 script id**（想按房间隔离就多配一个剧本文件）。
 5. 容量上限来自 server.yaml 的 `inject.*`（§2.2），超限 409 `mock_inject_limit_exceeded`，整批拒绝。
-6. `script_id` **只校验非空**，不校验该剧本是否真的存在：写错 id 的注入会安安静静留在队列里（永远没有请求来消费它），可以用 `GET /_test/inject.json` 查出来，或用 `DELETE` / `runtime/reset.json` 清掉。
+6. `script_id` 必须是**已加载的剧本 id**（空或未注册都返回 400 `mock_inject_invalid`，未注册时报 `script "<id>" is not registered`）——写错 id 不会安静入队。
+7. **请求体上限**：`POST /_test/inject.json` 的整个 body 上限是 `max_responses_per_queue × max_response_bytes` 再加 4 KiB 外壳余量（不低于 64 KiB），所以任何「条数与单条大小都不超容量上限」的 push 都能被完整读入；超过该上限返回 409 `mock_inject_limit_exceeded`（`inject request body exceeds N bytes`），**不会**被截断成 `mock_invalid_json`。单条响应超过 `max_response_bytes` 同样是 409，信息里给该条的 `index` 与字节数。
 
 ### 12.2 signal：带 payload 的命名事件
 
@@ -921,7 +923,8 @@ POST /_test/signals/gate_alice.json
 - 每个名字维护一个**待消费列表**（FIFO，元素 = 一次 raise 的 payload，可为 null）；`wait` 消费队头一个；
 - **允许先 raise 后 wait**（先到先存），测试不必和请求赛跑；有等待者时直接投递给队头等待者，不入队；
 - 名字规则 `^[A-Za-z_][A-Za-z0-9_.-]{0,63}$`，非法 400 `mock_signal_invalid`；不存在的名字在 raise 时自动创建；
-- `signals.max_names` 限制的是**有排队 payload 的信号名个数**：已知名字再 raise、或者只等待不 raise 都不占名额；超限 409 `mock_signal_limit_exceeded`。
+- `signals.max_names` 限制的是**有排队 payload 的信号名个数**：已知名字再 raise、或者只等待不 raise 都不占名额；超限 409 `mock_signal_limit_exceeded`；
+- **请求体上限 1 MiB**（信号 payload 没有配置项，固定上限）：超过返回 409 `mock_signal_limit_exceeded`（`signal body exceeds N bytes`），不会截断成 `mock_invalid_json`。
 
 ### 12.3 全清
 

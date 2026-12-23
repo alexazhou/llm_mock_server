@@ -262,3 +262,98 @@ func TestRuntimeResetEndpoint(t *testing.T) {
 		}
 	})
 }
+
+// TestInjectEndpointBodyLimitFollowsInjectLimits 覆盖 inject push 的请求体上限：
+// 上限跟着 inject.max_responses_per_queue × max_response_bytes 走，不再被普通管理
+// 接口的 64 KiB 卡住；真超限时报容量类错误（409），而不是把请求体截断后报 invalid JSON。
+func TestInjectEndpointBodyLimitFollowsInjectLimits(t *testing.T) {
+	t.Run("default limits accept a 66 KB response", func(t *testing.T) {
+		base := adminServer(t, map[string]string{"hello.yaml": helloScript})
+		// 66000 B 的 content：旧行为被 64 KiB 上限截断报 400 mock_invalid_json。
+		body := injectBody("hello", strings.Repeat("x", 66000))
+		if len(body) < 66000 {
+			t.Fatalf("body too small: %d", len(body))
+		}
+		status, raw := postJSON(t, base+"/_test/inject.json", body, nil)
+		if status != http.StatusOK || !strings.Contains(raw, `"pending":1`) {
+			t.Fatalf("POST inject (66 KB) = %d: %s", status, raw)
+		}
+		// 入队后被正常消费，长度原样带出。
+		status, resp := postJSON(t, base+"/mock/hello/v1/chat/completions", chatBody, nil)
+		if status != http.StatusOK || !strings.Contains(resp, strings.Repeat("x", 66000)) {
+			t.Fatalf("injected response = %d (len %d)", status, len(resp))
+		}
+	})
+
+	t.Run("default limits accept a ~1 MB response", func(t *testing.T) {
+		base := adminServer(t, map[string]string{"hello.yaml": helloScript})
+		// 1,000,000 B 的 content：仍小于默认 inject.max_response_bytes（1 MiB），
+		// 整条 push 必须能够被完整读入（旧行为在 64 KiB 处截断 / 连接被重置）。
+		content := strings.Repeat("z", 1000000)
+		status, raw := doAdminRequest(t, http.MethodPost, base+"/_test/inject.json", injectBody("hello", content))
+		if status != http.StatusOK || !strings.Contains(raw, `"pending":1`) {
+			t.Fatalf("POST inject (1 MB) = %d: %.200s", status, raw)
+		}
+	})
+
+	t.Run("body over the inject limit is 409 not invalid json", func(t *testing.T) {
+		serverYAML := "version: 1\nscripts_dir: scripts\ninject:\n  max_responses_per_queue: 2\n  max_response_bytes: 64\n"
+		base := newServerFromRouter(t, newTestRouter(t, serverYAML, map[string]string{"hello.yaml": helloScript}))
+		// 小上限下 injectBodyLimit 仍是 64 KiB 的下界，所以用 70 KB 的 body 触发「请求体超限」。
+		body := injectBody("hello", strings.Repeat("x", 70000))
+		status, raw := doAdminRequest(t, http.MethodPost, base+"/_test/inject.json", body)
+		if status != http.StatusConflict {
+			t.Fatalf("status = %d, want 409: %s", status, raw)
+		}
+		if !strings.Contains(raw, "mock_inject_limit_exceeded") || !strings.Contains(raw, "inject request body exceeds") {
+			t.Fatalf("body = %s", raw)
+		}
+		if strings.Contains(raw, "mock_invalid_json") {
+			t.Fatalf("must not report invalid json: %s", raw)
+		}
+		// 一条都没有入队。
+		var queues struct {
+			Queues map[string]any `json:"queues"`
+		}
+		getJSON(t, base+"/_test/inject.json", &queues)
+		if len(queues.Queues) != 0 {
+			t.Fatalf("queues = %+v", queues.Queues)
+		}
+	})
+}
+
+// TestSignalEndpointBodyLimit 覆盖信号接口的独立请求体上限（1 MiB）：
+// 超过 64 KiB 的 payload 现在能正常投递，真超限时给 409 mock_signal_limit_exceeded。
+func TestSignalEndpointBodyLimit(t *testing.T) {
+	base := adminServer(t, map[string]string{"hello.yaml": helloScript})
+
+	t.Run("100 KB payload is accepted", func(t *testing.T) {
+		payload := strings.Repeat("y", 100000)
+		status, raw := postJSON(t, base+"/_test/signals/gate.json", `{"payload":"`+payload+`"}`, nil)
+		if status != http.StatusOK || !strings.Contains(raw, `"pending":1`) {
+			t.Fatalf("POST signal (100 KB) = %d: %s", status, raw)
+		}
+		if status, raw := doAdminRequest(t, http.MethodDelete, base+"/_test/signals/gate.json", ""); status != http.StatusOK {
+			t.Fatalf("DELETE signal = %d: %s", status, raw)
+		}
+	})
+
+	t.Run("body over 1 MiB is 409 not invalid json", func(t *testing.T) {
+		payload := strings.Repeat("y", (1<<20)+1024)
+		status, raw := doAdminRequest(t, http.MethodPost, base+"/_test/signals/gate.json", `{"payload":"`+payload+`"}`)
+		if status != http.StatusConflict {
+			t.Fatalf("status = %d, want 409: %.200s", status, raw)
+		}
+		if !strings.Contains(raw, "mock_signal_limit_exceeded") {
+			t.Fatalf("body = %.200s", raw)
+		}
+		if strings.Contains(raw, "mock_invalid_json") {
+			t.Fatalf("must not report invalid json: %.200s", raw)
+		}
+	})
+}
+
+// injectBody 拼一条单响应的 inject push 请求体（content 为给定文本）。
+func injectBody(scriptID, content string) string {
+	return `{"script_id":"` + scriptID + `","responses":[{"content":"` + content + `"}]}`
+}
