@@ -102,7 +102,7 @@ func ValidateServerNode(file string, doc *yaml.Node) error {
 			return utils.NewPositionError(file, n, field, fmt.Sprintf("%s must be a string", field))
 		}
 	}
-	for _, section := range []string{"config", "transport", "runtime", "capture"} {
+	for _, section := range []string{"config", "transport", "runtime", "capture", "inject", "signals"} {
 		n, ok := utils.Field(root, section)
 		if !ok {
 			continue
@@ -123,6 +123,10 @@ func ValidateServerNode(file string, doc *yaml.Node) error {
 		{"capture", "capacity"},
 		{"capture", "max_body_bytes"},
 		{"capture", "max_total_bytes"},
+		{"inject", "max_queues"},
+		{"inject", "max_responses_per_queue"},
+		{"inject", "max_response_bytes"},
+		{"signals", "max_names"},
 	}
 	for _, field := range intFields {
 		if n := utils.Lookup(root, field.section, field.key); n != nil && n.Tag != "!!int" {

@@ -25,8 +25,10 @@ type CompiledText struct {
 	Literal    string
 	HasLiteral bool
 	Key        *SystemKey
-	// Var 是本轮捕获变量名（与 Key 互斥）；两者都为空表示静态字面量。
-	Var        string
+	// Var 是本轮捕获变量或 wait.payload 变量名（与 Key 互斥）；两者都为空表示静态字面量。
+	Var string
+	// VarPath 是 {var: …} 上可选的 path 选择器：取该变量值里的一个子值，保留原始 JSON 类型。
+	VarPath    *utils.JSONPath
 	Default    any
 	HasDefault bool
 }
@@ -41,14 +43,22 @@ func CompileTextValue(tv *model.TextValue) (*CompiledText, error) {
 	}
 	var compiled *CompiledText
 	if tv.Ref.Var != "" {
-		// 捕获变量引用：field/mode/path 属于系统 key 参数，对变量没有意义。
-		if tv.Ref.Field != "" || tv.Ref.Mode != "" || tv.Ref.Path != "" {
-			return nil, fmt.Errorf("variable reference %q does not accept field/mode/path", tv.Ref.Var)
+		// 变量引用：field/mode 属于系统 key 参数，对变量没有意义；path 合法——
+		// 用于从变量值（payload/capture 的 JSON 结构）里取子值。
+		if tv.Ref.Field != "" || tv.Ref.Mode != "" {
+			return nil, fmt.Errorf("variable reference %q does not accept field/mode", tv.Ref.Var)
 		}
 		if err := validateVarName("variable reference", tv.Ref.Var); err != nil {
 			return nil, err
 		}
 		compiled = &CompiledText{Var: tv.Ref.Var}
+		if tv.Ref.Path != "" {
+			path, err := utils.CompileJSONPath(tv.Ref.Path)
+			if err != nil {
+				return nil, fmt.Errorf("variable reference %q: path: %v", tv.Ref.Var, err)
+			}
+			compiled.VarPath = path
+		}
 	} else {
 		key, err := CompileSystemKey("system key reference", tv.Ref.Key, tv.Ref.Field, tv.Ref.Mode, tv.Ref.Path, true)
 		if err != nil {
@@ -74,13 +84,35 @@ func (t *CompiledText) IsStatic() bool { return t.Key == nil && t.Var == "" }
 func (t *CompiledText) Resolve(ctx *model.RequestContext) (any, error) {
 	if t.Var != "" {
 		value, ok := ctx.Vars[t.Var]
-		if ok {
-			return value, nil
+		if !ok {
+			if t.HasDefault {
+				return t.Default, nil
+			}
+			if t.VarPath != nil {
+				return nil, fmt.Errorf("variable %q has no value at path %s and no default", t.Var, t.VarPath.Raw())
+			}
+			return nil, fmt.Errorf("capture variable %q is not present in this request and has no default", t.Var)
 		}
-		if t.HasDefault {
-			return t.Default, nil
+		if t.VarPath != nil {
+			// 变量值可能是 null 或缺少该路径：两者都按「取不到」处理，有 default 用 default。
+			if value != nil {
+				sub, found := t.VarPath.Eval(value)
+				if found {
+					value, ok = sub, true
+				} else {
+					ok = false
+				}
+			} else {
+				ok = false
+			}
+			if !ok {
+				if t.HasDefault {
+					return t.Default, nil
+				}
+				return nil, fmt.Errorf("variable %q has no value at path %s and no default", t.Var, t.VarPath.Raw())
+			}
 		}
-		return nil, fmt.Errorf("capture variable %q is not present in this request and has no default", t.Var)
+		return value, nil
 	}
 	if t.Key == nil {
 		return t.Literal, nil

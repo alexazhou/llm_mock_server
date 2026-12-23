@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/base64"
 	"fmt"
+	"regexp"
 	"strings"
 	"unicode/utf8"
 
@@ -50,10 +51,19 @@ type CompiledStep struct {
 	Interval int64 // 纳秒
 	Chunks   *CompiledChunks
 	Duration int64 // 纳秒，仅 wait
-	Infinite bool  // wait.duration: infinite
+	Infinite bool  // wait.duration: infinite 或「不带 timeout 的 wait.signal」
 	Mode     string
 	Text     string
 	Count    int
+	// Signal 非空表示 wait 在等一个测试信号（此时 Duration/Infinite 的语义是「无限等」）。
+	Signal string
+	// Payload 非空表示把收到的信号 payload 绑定成变量（只在本次请求内有效）。
+	Payload string
+	// Timeout 是 wait.signal 的超时（纳秒）；HasTimeout=false 表示无限等（必须末步）。
+	Timeout    int64
+	HasTimeout bool
+	// OnTimeout 是 wait.signal 超时后的处理：continue（默认）/ abort / error。
+	OnTimeout string
 	// Raw 是 source=raw 的原始字节：text/base64 在加载期解码，fixture 由加载器读取。
 	Raw []byte
 	// RawSource 记录 raw 的来源（text/base64/fixture），仅用于诊断。
@@ -105,6 +115,10 @@ func CompileSteps(path string, out *model.RoundOutput, ef *EffectiveConfig) ([]C
 			}
 		case OpWait:
 			if step.Infinite && i != last {
+				if step.Signal != "" {
+					return nil, fieldErrAt(path, fmt.Sprintf("steps[%d].signal", i),
+						"wait.signal without timeout must be the last step")
+				}
 				return nil, fieldErrAt(path, fmt.Sprintf("steps[%d].duration", i),
 					"wait.duration: infinite must be the last step")
 			}
@@ -113,7 +127,7 @@ func CompileSteps(path string, out *model.RoundOutput, ef *EffectiveConfig) ([]C
 	final := steps[last]
 	if final.Op != OpEnd && !(final.Op == OpWait && final.Infinite) {
 		return nil, fieldErrAt(path, fmt.Sprintf("steps[%d]", last),
-			"steps must end with end or wait.duration: infinite; the framework never appends send or end")
+			"steps must end with end, wait.duration: infinite or wait.signal without timeout; the framework never appends send or end")
 	}
 	return steps, nil
 }
@@ -388,21 +402,129 @@ func hasSystemKeyLeaf(n *yaml.Node) bool {
 	return false
 }
 
-// compileWaitStep 校验 wait：只允许 duration 与 interval 之外的空字段。
+// compileWaitStep 校验 wait：只有两种形态——duration（时间等待）与 signal（等测试信号）。
+// 两种形态互斥：写了 signal 就不能再写 duration，反之 signal/payload/timeout/on_timeout
+// 也只能和 signal 一起出现。不带 timeout 的 signal 等待等同 infinite，必须是末步。
 func compileWaitStep(path, stepPath string, raw *model.Step, step CompiledStep) (CompiledStep, error) {
 	if raw.Source != "" || raw.Target != "" || raw.Chunks != nil || raw.Text != nil ||
 		raw.Base64 != nil || raw.Fixture != nil || raw.Count != nil || raw.Mode != "" {
-		return step, fieldErrAt(path, stepPath, "wait only accepts duration")
+		return step, fieldErrAt(path, stepPath,
+			"wait only accepts duration or signal (with payload, timeout and on_timeout)")
 	}
-	if raw.Duration == nil {
-		return step, fieldErrAt(path, stepPath+".duration", "duration is required on wait")
+	if raw.Signal == "" {
+		if raw.Payload != "" || raw.Timeout != nil || raw.OnTimeout != "" {
+			return step, fieldErrAt(path, stepPath,
+				"wait.payload, wait.timeout and wait.on_timeout require wait.signal")
+		}
+		if raw.Duration == nil {
+			return step, fieldErrAt(path, stepPath+".duration", "duration is required on wait")
+		}
+		if raw.Duration.Infinite {
+			step.Infinite = true
+			return step, nil
+		}
+		step.Duration = int64(raw.Duration.D)
+		return step, nil
 	}
-	if raw.Duration.Infinite {
+
+	if raw.Duration != nil {
+		return step, fieldErrAt(path, stepPath+".signal",
+			"wait.signal and wait.duration are mutually exclusive; a wait either waits a duration or a signal")
+	}
+	if err := checkSignalName(raw.Signal); err != nil {
+		return step, fieldErrAt(path, stepPath+".signal", err.Error())
+	}
+	step.Signal = raw.Signal
+	if raw.Payload != "" {
+		if err := validateVarName(stepPath+".payload", raw.Payload); err != nil {
+			return step, fieldErrAt(path, stepPath+".payload", err.Error())
+		}
+		step.Payload = raw.Payload
+	}
+	switch raw.OnTimeout {
+	case "":
+	case constants.WaitTimeoutContinue, constants.WaitTimeoutAbort, constants.WaitTimeoutError:
+		if raw.Timeout == nil {
+			return step, fieldErrAt(path, stepPath+".on_timeout", "wait.on_timeout requires wait.timeout")
+		}
+		step.OnTimeout = raw.OnTimeout
+	default:
+		return step, fieldErrAt(path, stepPath+".on_timeout",
+			fmt.Sprintf("wait.on_timeout must be %q, %q or %q, got %q",
+				constants.WaitTimeoutContinue, constants.WaitTimeoutAbort, constants.WaitTimeoutError, raw.OnTimeout))
+	}
+	if raw.Timeout == nil {
 		step.Infinite = true
 		return step, nil
 	}
-	step.Duration = int64(raw.Duration.D)
+	if raw.Timeout.D <= 0 {
+		return step, fieldErrAt(path, stepPath+".timeout", "wait.timeout must be a positive duration")
+	}
+	step.Timeout = int64(raw.Timeout.D)
+	step.HasTimeout = true
+	if step.OnTimeout == "" {
+		step.OnTimeout = constants.WaitTimeoutContinue
+	}
 	return step, nil
+}
+
+// signalNamePattern 是 signal 名的合法形态（管理接口路径与 wait.signal 共用）。
+var signalNamePattern = regexp.MustCompile(constants.SignalNamePattern)
+
+// checkSignalName 校验信号名。
+func checkSignalName(name string) error {
+	if !signalNamePattern.MatchString(name) {
+		return fmt.Errorf("invalid signal name %q; use letters, digits, underscore, dot and dash, starting with a letter or underscore (max 64 characters)", name)
+	}
+	return nil
+}
+
+// validateSignalWaits 收集 steps 里 wait.payload 声明的变量名，并校验 signal 等待的
+// 加载期约束：
+//   - payload 变量不得与本 round 的 capture 变量重名，也不得重复声明；
+//   - 带 payload 或带 on_timeout: abort/error 的 wait.signal 必须位于所有 send 之前。
+//
+// 第二条来自框架的求值时序：输出值（content / arguments / usage）在首个 send 之前的
+// prepare 阶段就全部解析完成，所以只有「前导等待」能影响本次响应。
+func validateSignalWaits(path string, steps []CompiledStep, captures []*CompiledCapture) ([]string, error) {
+	declared := DeclaredVars(captures)
+	firstSend := len(steps)
+	for i := range steps {
+		if steps[i].Op == OpSend {
+			firstSend = i
+			break
+		}
+	}
+	var payloads []string
+	seen := make(map[string]int)
+	for i := range steps {
+		step := &steps[i]
+		if step.Op != OpWait || step.Signal == "" {
+			continue
+		}
+		if step.Payload != "" {
+			if declared[step.Payload] {
+				return nil, fieldErrAt(path, fmt.Sprintf("steps[%d].payload", i),
+					fmt.Sprintf("wait.payload %q collides with a capture variable of the same round", step.Payload))
+			}
+			if prev, ok := seen[step.Payload]; ok {
+				return nil, fieldErrAt(path, fmt.Sprintf("steps[%d].payload", i),
+					fmt.Sprintf("duplicate wait.payload %q; it is already bound by steps[%d]", step.Payload, prev))
+			}
+			seen[step.Payload] = i
+			if i > firstSend {
+				return nil, fieldErrAt(path, fmt.Sprintf("steps[%d].payload", i),
+					"wait.payload must be bound before the first send step; output values are resolved before the first send")
+			}
+			payloads = append(payloads, step.Payload)
+		}
+		if step.OnTimeout != "" && step.OnTimeout != constants.WaitTimeoutContinue && i > firstSend {
+			return nil, fieldErrAt(path, fmt.Sprintf("steps[%d].on_timeout", i),
+				fmt.Sprintf("wait.on_timeout %q must be placed before the first send step; afterwards the response is already committed",
+					step.OnTimeout))
+		}
+	}
+	return payloads, nil
 }
 
 // compileEndStep 校验 end：只允许 mode，且必须是 normal 或 abort。

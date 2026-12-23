@@ -70,8 +70,14 @@ type PreparedOutput struct {
 	// Usage 为 nil 表示不输出任何 usage（usage_mode: omit）。
 	Usage *PreparedUsage
 
-	// Steps 是默认过程或显式 steps（加载期已编译）。
+	// Steps 是默认过程或显式 steps（加载期已编译）；已在 prepare 阶段执行过的
+	// 前导 wait.signal 已从本列表里摘掉。
 	Steps []CompiledStep
+
+	// PreWait 是前导 wait.signal 的执行结果（nil 表示没有前导等待）。
+	PreWait *PreWaitResult
+	// Signals 是信号总线：写入阶段执行 wait.signal 时使用。
+	Signals *SignalStore
 }
 
 // PrepareOutput 解析一份已编译 output 的全部动态内容。

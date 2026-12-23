@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/alexazhou/llm_mock_server/internal/model"
 	"github.com/alexazhou/llm_mock_server/internal/service"
+	"github.com/alexazhou/llm_mock_server/internal/utils"
 )
 
 // 本文件实现 `GET /health.json` 与 `/_test/*` 管理接口的 HTTP 层。
@@ -86,6 +88,131 @@ func registerAdmin(mux *http.ServeMux, admin *service.Admin) {
 		writeJSON(w, http.StatusOK, result)
 	})
 	mux.HandleFunc("/_test/scripts/", handleScriptCounter(admin))
+	mux.HandleFunc("/_test/inject.json", handleInject(admin))
+	mux.HandleFunc("/_test/signals.json", func(w http.ResponseWriter, r *http.Request) {
+		if !allowMethod(w, r, http.MethodGet) {
+			return
+		}
+		writeJSON(w, http.StatusOK, admin.SignalPending())
+	})
+	mux.HandleFunc("/_test/signals/", handleSignal(admin))
+	mux.HandleFunc("/_test/runtime/reset.json", func(w http.ResponseWriter, r *http.Request) {
+		if !allowMethod(w, r, http.MethodPost) {
+			return
+		}
+		writeJSON(w, http.StatusOK, admin.RuntimeReset())
+	})
+}
+
+// injectRequest 是 `POST /_test/inject.json` 的请求体：script_id 与 responses
+// （每条响应的形状与剧本的 output 相同，原文交给 service 编译校验）。
+type injectRequest struct {
+	ScriptID  string            `json:"script_id"`
+	Responses []json.RawMessage `json:"responses"`
+}
+
+// handleInject 处理 `/_test/inject.json` 的 GET / POST / DELETE。
+func handleInject(admin *service.Admin) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			writeJSON(w, http.StatusOK, admin.InjectQueues())
+		case http.MethodPost:
+			var body injectRequest
+			if ferr := decodeAdminBody(w, r, &body); ferr != nil {
+				writeError(w, ferr)
+				return
+			}
+			result, ferr := admin.InjectPush(body.ScriptID, body.Responses)
+			if ferr != nil {
+				writeError(w, ferr)
+				return
+			}
+			writeJSON(w, http.StatusOK, result)
+		case http.MethodDelete:
+			scriptID := r.URL.Query().Get("script_id")
+			result, ferr := admin.InjectClear(scriptID)
+			if ferr != nil {
+				writeError(w, ferr)
+				return
+			}
+			writeJSON(w, http.StatusOK, result)
+		default:
+			methodNotAllowed(w, r, "GET, POST, DELETE")
+		}
+	}
+}
+
+// signalRequest 是 `POST /_test/signals/{name}.json` 的请求体；省略 payload 表示 null。
+type signalRequest struct {
+	Payload json.RawMessage `json:"payload"`
+}
+
+// handleSignal 处理 `/_test/signals/{name}.json` 的 POST（raise）与 DELETE（clear）。
+func handleSignal(admin *service.Admin) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/_test/signals/")
+		if !strings.HasSuffix(rest, ".json") {
+			writeError(w, unknownAdminPath(r.URL.Path))
+			return
+		}
+		name := strings.TrimSuffix(rest, ".json")
+		if name == "" || strings.Contains(name, "/") {
+			writeError(w, unknownAdminPath(r.URL.Path))
+			return
+		}
+		switch r.Method {
+		case http.MethodPost:
+			var body signalRequest
+			if ferr := decodeAdminBody(w, r, &body); ferr != nil {
+				writeError(w, ferr)
+				return
+			}
+			payload, err := decodeSignalPayload(body.Payload)
+			if err != nil {
+				writeError(w, model.NewFrameworkError(model.CodeInvalidJSON,
+					"invalid signal payload: "+err.Error()))
+				return
+			}
+			result, ferr := admin.RaiseSignal(name, payload)
+			if ferr != nil {
+				writeError(w, ferr)
+				return
+			}
+			writeJSON(w, http.StatusOK, result)
+		case http.MethodDelete:
+			result, ferr := admin.ClearSignal(name)
+			if ferr != nil {
+				writeError(w, ferr)
+				return
+			}
+			writeJSON(w, http.StatusOK, result)
+		default:
+			methodNotAllowed(w, r, "POST, DELETE")
+		}
+	}
+}
+
+// decodeSignalPayload 解码信号 payload：数字保留原始十进制文本（utils.Number），
+// 空 payload 视为 null。
+func decodeSignalPayload(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return utils.NormalizeJSON(value), nil
+}
+
+// methodNotAllowed 写 405 并在 Allow 里列出全部支持的方法。
+func methodNotAllowed(w http.ResponseWriter, r *http.Request, methods string) {
+	w.Header().Set("Allow", methods)
+	writeError(w, model.NewFrameworkError(model.CodeMethodNotAllowed,
+		"method "+r.Method+" is not allowed; this endpoint accepts "+methods))
 }
 
 // verifyRequest 是 `POST /_test/capture/verify.json` 的请求体。

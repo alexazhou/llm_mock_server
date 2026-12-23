@@ -11,16 +11,18 @@ import (
 // 管理接口不占用 max_active_requests，也不参与任何剧本的 request.count。
 
 // Admin 聚合管理接口需要的只读视图与可变状态。Counters 与 Capture 必须与
-// Executor 使用同一实例，否则查询到的不是同一份进程状态。
+// Executor 使用同一实例，否则查询到的不是同一份进程状态（Signals / Inject 同理）。
 type Admin struct {
 	Loaded   *Loaded
 	Counters *CounterStore
 	Capture  *Capture
+	Signals  *SignalStore
+	Inject   *InjectStore
 }
 
-// NewAdmin 用与执行器共享的计数状态和 capture 窗口构建管理接口。
-func NewAdmin(loaded *Loaded, counters *CounterStore, capture *Capture) *Admin {
-	return &Admin{Loaded: loaded, Counters: counters, Capture: capture}
+// NewAdmin 用与执行器共享的计数、capture、信号与注入状态构建管理接口。
+func NewAdmin(loaded *Loaded, counters *CounterStore, capture *Capture, signals *SignalStore, inject *InjectStore) *Admin {
+	return &Admin{Loaded: loaded, Counters: counters, Capture: capture, Signals: signals, Inject: inject}
 }
 
 // ScriptURLs 是剧本固定生成的三条协议路径。

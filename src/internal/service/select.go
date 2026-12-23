@@ -25,6 +25,8 @@ const (
 	MatchByDefault MatchKind = "default"
 	// MatchByNone 表示既没有区间覆盖也没有 default。
 	MatchByNone MatchKind = "unmatched"
+	// MatchByInject 表示本请求命中了事件注入队列，未做 round 定位。
+	MatchByInject MatchKind = "inject"
 )
 
 // LocateRound 按 output_count 定位唯一 round：先扫显式区间，未覆盖时用 default 兜底。

@@ -244,20 +244,29 @@ func CollectVarRefs(n *yaml.Node) []string {
 	return refs
 }
 
-// CheckVarRefs 校验一个 output 里的 {var: …} 引用都来自本 round 的捕获声明。
+// CheckVarRefs 校验一个 output 里的 {var: …} 引用都来自本 round 的捕获声明
+// 或同一 output 里的 wait.payload 声明（extra）。
 // 悬空引用必须在加载期报错：等到运行期才发现「变量永远取不到」代价高得多。
-func CheckVarRefs(file string, base *yaml.Node, path string, captures []*CompiledCapture) error {
+func CheckVarRefs(file string, base *yaml.Node, path string, captures []*CompiledCapture, extra ...string) error {
 	refs := CollectVarRefs(base)
 	if len(refs) == 0 {
 		return nil
 	}
 	declared := DeclaredVars(captures)
+	if len(extra) > 0 {
+		if declared == nil {
+			declared = make(map[string]bool, len(extra))
+		}
+		for _, name := range extra {
+			declared[name] = true
+		}
+	}
 	for _, name := range refs {
 		if declared[name] {
 			continue
 		}
 		return utils.NewPositionError(file, base, path,
-			fmt.Sprintf("%s references capture variable %q, which this round does not declare in input.capture", path, name))
+			fmt.Sprintf("%s references capture variable %q, which this round does not declare in input.capture or bind with wait.payload", path, name))
 	}
 	return nil
 }

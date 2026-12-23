@@ -26,6 +26,10 @@ type Executor struct {
 	Diagnostics *Diagnostics
 	// InstanceID 是本进程的实例标识，同时用于 capture cursor 校验。
 	InstanceID string
+	// Signals 是进程级测试信号总线（wait.signal 消费、管理接口 raise）。
+	Signals *SignalStore
+	// Inject 是进程级事件注入队列（管理接口 push、请求优先消费）。
+	Inject *InjectStore
 }
 
 // Option 在构造执行器时注入可选能力（目前只有 JSONL 诊断）。
@@ -50,6 +54,8 @@ func NewExecutor(loaded *Loaded, opts ...Option) *Executor {
 		Capacity:   NewCapacity(loaded.Resolved.MaxActiveRequests),
 		Capture:    NewCapture(instanceID, loaded.Resolved.CaptureCapacity, loaded.Resolved.CaptureMaxBodyBytes, loaded.Resolved.CaptureMaxTotalBytes),
 		InstanceID: instanceID,
+		Signals:    NewSignalStore(loaded.Resolved.SignalsMaxNames),
+		Inject:     NewInjectStore(loaded.Resolved.InjectMaxQueues, loaded.Resolved.InjectMaxResponsesPerQueue, loaded.Resolved.InjectMaxResponseBytes),
 	}
 	for _, opt := range opts {
 		opt(executor)
@@ -105,6 +111,7 @@ func (x *Execution) Finish(outcome WriteOutcome) {
 		endReason = "client_disconnect"
 	}
 	x.recorder.setSteps(outcome.Steps)
+	x.recorder.appendWaitedSignals(outcome.WaitedSignals)
 	x.recorder.finish(result, nil, outcome.Written, endReason)
 }
 
@@ -202,6 +209,46 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 	ctx.OutputCount = parsed.OutputCount
 	ctx.RoundInput = parsed.RoundInput
 
+	// 前导 wait.signal 期间请求上下文结束时的收口：与写入阶段的客户端取消同口径。
+	cancelWait := func() (*Execution, *model.FrameworkError) {
+		execution.finished = true
+		recorder.finish("client_cancel", nil, 0, "client_disconnect")
+		execution.Release()
+		return nil, model.NewFrameworkError(model.CodeInternalError, "request cancelled while waiting for signal")
+	}
+
+	// 事件注入：该脚本有排队的注入响应时优先消费（FIFO），命中后不再做 round 定位，
+	// 也不跑 assert 与 capture；队列空则原样走剧本。
+	if e.Inject != nil {
+		if injected, ok := e.Inject.Pop(scriptID); ok {
+			recorder.setInjected(scriptID, injected.Index)
+			recorder.setRoundOutcome(ctx.OutputCount, 0, 0, string(MatchByInject))
+			count := counters.Next(protocol)
+			ctx.Count = &count
+			recorder.setRequestCount(count)
+			recorder.setOutputIndex(injected.Index)
+			prepared, ferr, cancelled := e.prepareOutput(r.Context(), ctx, injected.Output, recorder)
+			if cancelled {
+				return cancelWait()
+			}
+			if ferr != nil {
+				return fail(ferr)
+			}
+			execution.ExecutionResult = &ExecutionResult{
+				ScriptID:     scriptID,
+				Protocol:     protocol,
+				RequestID:    requestID,
+				RequestCount: count,
+				OutputCount:  ctx.OutputCount,
+				OutputIndex:  injected.Index,
+				Status:       prepared.Status,
+				Stream:       prepared.Stream,
+				Prepared:     prepared,
+			}
+			return execution, nil
+		}
+	}
+
 	round, matchedBy, ferr := LocateRound(script, ctx.OutputCount)
 	if ferr != nil {
 		recorder.setRoundOutcome(ctx.OutputCount, 0, 0, string(matchedBy))
@@ -254,7 +301,10 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 	}
 	recorder.setOutputIndex(output.Index)
 
-	prepared, ferr := PrepareOutput(ctx, output, e.Loaded.Resolved.MaxOutputBytes)
+	prepared, ferr, cancelled := e.prepareOutput(r.Context(), ctx, output, recorder)
+	if cancelled {
+		return cancelWait()
+	}
 	if ferr != nil {
 		return fail(ferr)
 	}
