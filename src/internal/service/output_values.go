@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -20,7 +21,8 @@ import (
 // 协议容器与 SSE 事件序列在 adapter_*.go 与 steps 引擎里，不在这里。
 
 // CompiledText 是 content / reasoning / error.message / error.param 的编译结果：
-// 静态字面量或系统 key 引用（引用可带 default）。
+// 静态字面量或系统 key 引用（引用可带 default）；也是 arguments 这类 JSON 值里
+// 叶子引用（{key: …} / {var: …}）的编译结果（引用还可带 as: int）。
 type CompiledText struct {
 	Literal    string
 	HasLiteral bool
@@ -31,10 +33,19 @@ type CompiledText struct {
 	VarPath    *utils.JSONPath
 	Default    any
 	HasDefault bool
+	// AsInt 表示引用带 as: int：命中（非 default）的值在求值时转成整数（JSON number）。
+	AsInt bool
 }
 
-// CompileTextValue 编译一个文本字段；allowCount 允许 request.count 引用。
+// CompileTextValue 编译一个文本字段（content / reasoning / error.message /
+// error.param）。这些位置在协议上固定要求字符串，因此不接受 as: int。
 func CompileTextValue(tv *model.TextValue) (*CompiledText, error) {
+	return compileTextValue(tv, true)
+}
+
+// compileTextValue 编译一个值引用；textOnly 表示它位于只接受字符串的槽位
+// （此时拒绝 as: int）。其余语义两种位置完全一致。
+func compileTextValue(tv *model.TextValue, textOnly bool) (*CompiledText, error) {
 	if tv == nil {
 		return nil, nil
 	}
@@ -66,10 +77,28 @@ func CompileTextValue(tv *model.TextValue) (*CompiledText, error) {
 		}
 		compiled = &CompiledText{Key: key}
 	}
+	if tv.Ref.As != "" {
+		if tv.Ref.As != valueAsInt {
+			return nil, fmt.Errorf("as: only %q is supported, got %q", valueAsInt, tv.Ref.As)
+		}
+		if textOnly {
+			return nil, fmt.Errorf("as: int is not allowed here: this field requires a string")
+		}
+		compiled.AsInt = true
+	}
 	if tv.Ref.Default != nil {
 		value, err := utils.FromYAMLNode(tv.Ref.Default.Node)
 		if err != nil {
 			return nil, fmt.Errorf("default: %v", err)
+		}
+		if compiled.AsInt {
+			// default 本身必须已经是整数：as: int 不会对 default 做二次转换，
+			// 避免写出 {var: x, as: int, default: "abc"} 这种自相矛盾的配置。
+			number, reason := integerValue(value)
+			if reason != "" {
+				return nil, fmt.Errorf("default: with as: int the default must be an integer, got %s", rawValueText(value))
+			}
+			value = number
 		}
 		compiled.Default = value
 		compiled.HasDefault = true
@@ -81,17 +110,32 @@ func CompileTextValue(tv *model.TextValue) (*CompiledText, error) {
 func (t *CompiledText) IsStatic() bool { return t.Key == nil && t.Var == "" }
 
 // Resolve 求值：静态字面量直接返回；引用读取失败时报错，缺失时用 default。
+// 声明了 as: int 时顺序固定为：读源值 → path 提取 → 缺失判定（有 default 直接返回
+// default，不经过 as 转换）→ 对命中的值做 as 转换。
 func (t *CompiledText) Resolve(ctx *model.RequestContext) (any, error) {
+	value, fromDefault, err := t.resolveSource(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if fromDefault || !t.AsInt {
+		return value, nil
+	}
+	return t.convertAsInt(value)
+}
+
+// resolveSource 读取源值、执行 path 提取并做缺失兜底；fromDefault=true 表示结果
+// 来自 default（default 已经是最终值，不再经过 as 转换）。
+func (t *CompiledText) resolveSource(ctx *model.RequestContext) (any, bool, error) {
 	if t.Var != "" {
 		value, ok := ctx.Vars[t.Var]
 		if !ok {
 			if t.HasDefault {
-				return t.Default, nil
+				return t.Default, true, nil
 			}
 			if t.VarPath != nil {
-				return nil, fmt.Errorf("variable %q has no value at path %s and no default", t.Var, t.VarPath.Raw())
+				return nil, false, fmt.Errorf("variable %q has no value at path %s and no default", t.Var, t.VarPath.Raw())
 			}
-			return nil, fmt.Errorf("capture variable %q is not present in this request and has no default", t.Var)
+			return nil, false, fmt.Errorf("capture variable %q is not present in this request and has no default", t.Var)
 		}
 		if t.VarPath != nil {
 			// 变量值可能是 null 或缺少该路径：两者都按「取不到」处理，有 default 用 default。
@@ -107,27 +151,121 @@ func (t *CompiledText) Resolve(ctx *model.RequestContext) (any, error) {
 			}
 			if !ok {
 				if t.HasDefault {
-					return t.Default, nil
+					return t.Default, true, nil
 				}
-				return nil, fmt.Errorf("variable %q has no value at path %s and no default", t.Var, t.VarPath.Raw())
+				return nil, false, fmt.Errorf("variable %q has no value at path %s and no default", t.Var, t.VarPath.Raw())
 			}
 		}
-		return value, nil
+		return value, false, nil
 	}
 	if t.Key == nil {
-		return t.Literal, nil
+		return t.Literal, false, nil
 	}
 	value, found, err := t.Key.Read(ctx)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if !found {
 		if t.HasDefault {
-			return t.Default, nil
+			return t.Default, true, nil
 		}
-		return nil, fmt.Errorf("%s is not present in the request and has no default", t.Key.String())
+		return nil, false, fmt.Errorf("%s is not present in the request and has no default", t.Key.String())
 	}
-	return value, nil
+	return value, false, nil
+}
+
+// valueAsInt 是 as 当前唯一支持的取值。
+const valueAsInt = "int"
+
+// ValueAsError 是 as: int 转换失败的结构化错误：点名引用来源（变量名或系统 key）、
+// 原值与目标类型。它随 prepare 失败以 details 形式带给调用方。
+type ValueAsError struct {
+	// Source 是引用来源的展示文本，如 variable "job_id" 或 system key request.query.limit。
+	Source string
+	// Variable / Key 二选一：{var: …} 的变量名，或 {key: …} 的 key 文本。
+	Variable string
+	Key      string
+	// Raw 是原值的文本形态（字符串按原文，其他类型按其 JSON 文本）。
+	Raw string
+	// As 是目标类型（现只可能是 int）。
+	As string
+	// Reason 是拒绝的具体原因。
+	Reason string
+}
+
+func (e *ValueAsError) Error() string {
+	return fmt.Sprintf("%s: %s (as: %s)", e.Source, e.Reason, e.As)
+}
+
+// convertAsInt 把命中的值转成整数（utils.Number，序列化后是裸 JSON 数字）。
+// 不静默变 0、不回退字符串：不可转换的值一律报错。
+func (t *CompiledText) convertAsInt(value any) (any, error) {
+	number, reason := integerValue(value)
+	if reason == "" {
+		return number, nil
+	}
+	valueErr := &ValueAsError{Raw: rawValueText(value), As: valueAsInt, Reason: reason}
+	if t.Var != "" {
+		valueErr.Source = fmt.Sprintf("variable %q", t.Var)
+		valueErr.Variable = t.Var
+	} else {
+		valueErr.Source = "system key " + t.Key.String()
+		valueErr.Key = t.Key.String()
+	}
+	return nil, valueErr
+}
+
+// integerValue 把值规范成十进制整数文本；第二个返回值非空表示拒绝原因。
+// 只认十进制整数：字符串走 ParseInt(text, 10, 64)；数字必须是整数且在 int64 范围；
+// 布尔、null、对象、数组一律拒绝。
+func integerValue(value any) (utils.Number, string) {
+	switch typed := value.(type) {
+	case string:
+		return parseIntegerText(typed)
+	case utils.Number:
+		return parseIntegerText(string(typed))
+	case json.Number:
+		return parseIntegerText(typed.String())
+	case int:
+		return utils.Number(strconv.FormatInt(int64(typed), 10)), ""
+	case int64:
+		return utils.Number(strconv.FormatInt(typed, 10)), ""
+	}
+	return "", fmt.Sprintf("%s value cannot be converted to an integer", describeJSONValue(value))
+}
+
+// parseIntegerText 解析十进制整数文本并规范化（"007" → 7）。
+func parseIntegerText(text string) (utils.Number, string) {
+	number, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		if errors.Is(err, strconv.ErrRange) {
+			return "", fmt.Sprintf("%q is out of range for a 64-bit integer", text)
+		}
+		return "", fmt.Sprintf("%q is not a base-10 integer", text)
+	}
+	return utils.Number(strconv.FormatInt(number, 10)), ""
+}
+
+// rawValueText 是 details.value 与错误消息里的原值文本：字符串取原文，
+// 其它类型取其 JSON 文本或类型描述。
+func rawValueText(value any) string {
+	switch typed := value.(type) {
+	case nil:
+		return "null"
+	case string:
+		return typed
+	case utils.Number:
+		return string(typed)
+	case json.Number:
+		return typed.String()
+	case bool:
+		return strconv.FormatBool(typed)
+	case int:
+		return strconv.Itoa(typed)
+	case int64:
+		return strconv.FormatInt(typed, 10)
+	}
+	return describeJSONValue(value)
 }
 
 // ResolveString 求值并要求结果是 JSON 字符串；其他类型一律报错。
@@ -172,7 +310,7 @@ func CompileOutputValue(rel string, n *yaml.Node) (*CompiledValue, error) {
 	if ref, ok, err := asOutputValueRef(n); err != nil {
 		return nil, valueError(rel, err.Error())
 	} else if ok {
-		text, err := CompileTextValue(ref)
+		text, err := compileTextValue(ref, false)
 		if err != nil {
 			return nil, valueError(rel, err.Error())
 		}
@@ -259,7 +397,7 @@ func (v *CompiledValue) Resolve(ctx *model.RequestContext) (any, error) {
 		for _, name := range v.Keys {
 			item, err := v.Object[name].Resolve(ctx)
 			if err != nil {
-				return nil, fmt.Errorf("%s: %v", name, err)
+				return nil, fmt.Errorf("%s: %w", name, err)
 			}
 			object[name] = item
 		}
@@ -269,7 +407,7 @@ func (v *CompiledValue) Resolve(ctx *model.RequestContext) (any, error) {
 	for i, item := range v.Array {
 		value, err := item.Resolve(ctx)
 		if err != nil {
-			return nil, fmt.Errorf("[%d]: %v", i, err)
+			return nil, fmt.Errorf("[%d]: %w", i, err)
 		}
 		array = append(array, value)
 	}
@@ -324,7 +462,7 @@ func asOutputValueRef(n *yaml.Node) (*model.TextValue, bool, error) {
 			return nil, false, nil
 		}
 		switch keyNode.Value {
-		case "key", "var", "field", "mode", "path", "default":
+		case "key", "var", "field", "mode", "path", "default", "as":
 		default:
 			return nil, false, nil
 		}

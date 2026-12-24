@@ -52,7 +52,7 @@ func (t *TextValue) UnmarshalYAML(n *yaml.Node) error {
 }
 
 // SystemKeyRef 是只读引用：要么读系统 key（key），要么读本轮捕获变量（var），二者互斥。
-// 两种形态共用同一套 field/mode/path/default 语法，保证 output 里的值引用只有一种写法。
+// 两种形态共用同一套 field/mode/path/default/as 语法，保证 output 里的值引用只有一种写法。
 type SystemKeyRef struct {
 	Key     string
 	Var     string
@@ -60,6 +60,9 @@ type SystemKeyRef struct {
 	Mode    string
 	Path    string
 	Default *Value
+	// As 是可选的目标类型（现只支持 int）：在构建输出（引用求值）时把命中的值转成
+	// 整数，而不是在 input.capture 捕获时转换。取值白名单由加载期校验。
+	As string
 }
 
 // UnmarshalYAML 手工解析引用结构，保证未知字段与无效类型都被拒绝。
@@ -91,6 +94,12 @@ func (r *SystemKeyRef) UnmarshalYAML(n *yaml.Node) error {
 			case "path":
 				r.Path = valNode.Value
 			}
+		case "as":
+			// 目标类型：非空字符串，具体取值（int）由加载期校验。
+			if valNode.Kind != yaml.ScalarNode || valNode.Tag != "!!str" || valNode.Value == "" {
+				return fmt.Errorf("system key reference field %q must be a non-empty string", keyNode.Value)
+			}
+			r.As = valNode.Value
 		case "default":
 			r.Default = &Value{Node: valNode}
 		default:

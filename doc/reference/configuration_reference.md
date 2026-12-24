@@ -541,6 +541,7 @@ rounds:
 - **变量只能整体替换一个字段的值**，不能拼进一段文本：`content: "房间 {var: room} 已收到"` **不支持**（会原样输出字面量）；
 - 单值形态用 `name`，默认取第 1 个括号，可用 `group: N` 指定第 N 个括号；多值形态用 `vars: [a, b, …]`，按顺序对应括号，数量必须与括号数一致；`vars` 与 `group` **不能同写**；
 - 省略 `regex` 时直接取该 key 的原始值（此时**不得**写 `vars` / `group`）；原值是什么类型就保留什么类型（数字仍是数字、对象仍是对象）；
+- 捕获**只做提取**，不做类型转换：写了 `regex` 的变量一律是字符串；要在输出里当整数用，在 `output` 的值引用上写 `as: int`（见 §7.5）——这样同一个变量可以在一个字段当字符串、在另一个字段当整数；
 - 可用位置：`content`、`reasoning`、`tool_calls[].arguments`（任意嵌套层级）、`error.message`、`error.param`；**`config.usage` 不支持**（那里只接受数字或系统 key 引用）；
 - 默认值只写在**使用处**：`{ var: room, default: general }`；取不到（整条正则不匹配、或可选组未参与匹配）且没写默认值 ⇒ 明确报错，点名变量、来源 key、正则；
 - `{ var: room }` 可以再带一个 `path`（JSONPath）取变量值的子字段：`{ var: gate, path: $.job_id }`，详见 §7.4；
@@ -572,7 +573,57 @@ rounds:
 - 可用位置与不带 `path` 的 `{var: …}` 一致：`content` / `reasoning` / `tool_calls[].arguments`（任意嵌套层级）/ `error.message` / `error.param`；`config.usage` 仍不支持；
 - 解析顺序：**变量没绑定**（含 payload 为 `null` 因而没绑定）或 **`path` 未命中**，这两种才算「取不到」——写了 `default` 就用 `default`；没写 `default` ⇒ `mock_output_prepare_error`，带 `path` 时报 `variable "gate" has no value at path $.job_id and no default`，不给 `path` 时沿用 `capture variable "gate" is not present in this request and has no default`；
 - `path` **命中但该处的值本身是 `null`** 时按原样返回 `null`（**不算**取不到，`default` 不生效）——与 `{key: …, path: …}` 读请求时的口径一致（null 是一个值，不是缺失）；
-- 加载期校验：`path` 语法非法会让剧本加载失败（`variable reference "gate": path: …`）；`{var: …}` 仍**不接受** `field` / `mode`（报错 `variable reference "…" does not accept field/mode`）。
+- 加载期校验：`path` 语法非法会让剧本加载失败（`variable reference "gate": path: …`）；`{var: …}` 仍**不接受** `field` / `mode`（报错 `variable reference "…" does not accept field/mode`）；
+- `path` 可与 `as: int` 同用：先取子值再转整数（`{ var: gate, path: $.job_id, as: int }`）；`path` **命中 `null`** 时不算缺失（`default` 不生效），进入转换后报类型转换错误（§7.5）。
+
+### 7.5 `as: int`：把引用值转成整数
+
+类型转换**不在 `input.capture` 阶段做**，而是在构建输出（求值 `{var: …}` / `{key: …}` 值引用）时做：捕获只负责提取，同一个变量可以在一个字段当字符串用、在另一个字段当整数用。
+
+```yaml
+rounds:
+  - input:
+      capture:
+        - key: request.body
+          regex: 'roomName: (\S+)[\s\S]*?jobId: (\d+)'
+          vars: [room, job_id]                 # 捕获只提取：两个变量都是字符串
+    output:
+      content: { var: job_id }                 # 当字符串用：输出 "2481"
+      tool_calls:
+        - name: send_chat_msg
+          arguments:
+            room_name: { var: room }           # 原样字符串 "小马哥"
+        - name: finish_job
+          arguments:
+            job_id: { var: job_id, as: int }   # 当整数用：序列化为裸数字 2481
+```
+
+同样适用于 `path` 子值与系统 key 直读：
+
+```yaml
+job_id: { var: gate, path: $.job_id, as: int }             # 先取子值再转整数
+limit: { key: request.query, field: limit, as: int }       # 天然是字符串的 query 也能转
+limit: { key: request.json_body, path: $.limit, as: int, default: 20 }
+```
+
+规则：
+
+- 写法：`as: int` 写在输出值引用上——`{ var: …, as: int }` 或 `{ key: …, as: int }`，可同时带 `path` / `default`；
+- 求值顺序固定：**读源值 → `path` 提取（若有）→ 缺失判定与 `default` 兜底 → `as: int` 转换**；
+  - 取不到（变量未绑定、`path` 未命中）且写了 `default` ⇒ 直接返回 `default`（不再经过转换；所以 `default` 本身必须是整数，见下）；
+  - 取不到且没写 `default` ⇒ 沿用既有缺失报错（`mock_output_prepare_error`）；
+  - `path` 命中但该处值是 `null` ⇒ 不算缺失（`default` 不生效），进入转换后报错（`null value cannot be converted to an integer`）；
+- 允许的输入：十进制整数文本（`"2481"`、`"-12"`、`"007"` → `7`、`"+3"` → `3`）与本身是整数的 JSON 数字（`2481`）；结果是 JSON number，工具参数 `type: integer` 直接可用；
+- 拒绝的输入（**不静默变 0、不回退字符串**）：小数或科学计数法（`"3.5"`、`3.5`、`"1e5"`）、非数字串（`"3x"`、`""`）、超出 64 位整数范围、布尔值、`null`、对象、数组；
+- 非法值的报错：`mock_output_prepare_error`（HTTP 500）。`message` 点名引用来源与原值，例如
+  `tool_calls[0].arguments: job_id: variable "job_id": "3x" is not a base-10 integer (as: int)`（来源是系统 key 时写成 `system key request.query(limit): …`，超范围时写 `… is out of range for a 64-bit integer (as: int)`），`details` 带 `variable`（或 `key`）/ `value` / `as`；
+- 加载期校验（任一不满足 ⇒ 剧本加载失败）：
+  - `as` 只接受 `int`：其他取值报 `as: only "int" is supported, got "…"`；非字符串或空串直接被拒（`system key reference field "as" must be a non-empty string`）；
+  - **纯字符串槽位拒绝 `as: int`**：`content`、`reasoning`、`error.message`、`error.param` 固定要求字符串，写 `as: int` 报 `as: int is not allowed here: this field requires a string`；`config.usage` 也不支持（`as: int is not supported in usage`）；
+  - `as: int` 与 `default` 同写时，`default` 必须已经是整数：`default: 20` 可以，`default: "none"` / `1.5` / `true` 报 `default: with as: int the default must be an integer, got …`；
+  - `input.capture` **不接受** `as` 字段（转换不在捕获阶段做）；
+- 只有真正被选中的 output 分支才会触发转换：`when` 没命中的候选里写了会失败的 `as: int` 引用，不会让本次请求失败；
+- `/_test/inject.json` 动态注入的响应走同一套编译与求值，语法与上述校验完全一致（注入响应里可以用 `{ key: …, as: int }`）。
 
 ## 8. 在 Round 内匹配 Output
 
@@ -679,7 +730,7 @@ rounds:
 
 ### 9.2 工具调用
 
-ToolCall 的非空 name 和 arguments 必填。arguments 必须是可表示为 JSON 的值（其内部字段值允许使用系统 key 引用，如 `{key: request.round_input, path: $[0].content}`），所有 object key 必须是 string，不能包含 YAML 专有类型。协议适配器在 `output prepare` 阶段先解析动态引用，再将所有层级的 object key 按字典序排列并确定性地序列化为紧凑 JSON。id 可选；省略时由框架生成协议合法的 ID，显式提供时必须是非空字符串。
+ToolCall 的非空 name 和 arguments 必填。arguments 必须是可表示为 JSON 的值（其内部字段值允许使用系统 key 引用或捕获变量引用，如 `{key: request.round_input, path: $[0].content}`、`{var: job_id, as: int}`——后者把取到的值转成 JSON 整数，见 §7.5），所有 object key 必须是 string，不能包含 YAML 专有类型。协议适配器在 `output prepare` 阶段先解析动态引用，再将所有层级的 object key 按字典序排列并确定性地序列化为紧凑 JSON。id 可选；省略时由框架生成协议合法的 ID，显式提供时必须是非空字符串。
 
 ```yaml
 rounds:
@@ -861,7 +912,7 @@ rounds:
 | `mock_round_not_found` | 请求的 `output_count` 没有被任何 round 覆盖，且没有 `default` |
 | `mock_assertion_failed` | 顶层 assert 或该 round 的 `input.assert` 失败 |
 | `mock_output_not_found` | round 已命中，但 `outputs` 里没有一个 `when` 匹配 |
-| `mock_output_prepare_error` | 输出字段求值失败，例如 `{var: room}` 取不到值且没写 `default` |
+| `mock_output_prepare_error` | 输出字段求值失败，例如 `{var: room}` 取不到值且没写 `default`；或 `as: int` 转换失败（取到的值不是十进制整数，`details` 带 `variable`/`key`、`value`、`as`，见 §7.5） |
 | `mock_output_count_unavailable` | 请求无法推导历史输出轮数（如只带 `previous_response_id` 的 Responses 请求） |
 | `mock_script_not_found` | URL 里的剧本 id 不存在（注意：路径形如 `/mock/<script-id>/v1/chat/completions`） |
 | `mock_wait_timeout` | `wait.signal` 写了 `on_timeout: error` 且等到超时（HTTP 504） |
@@ -897,7 +948,7 @@ POST /_test/inject.json
 规则：
 
 1. **优先级**：该剧本收到的请求先看注入队列——非空 ⇒ 出队一条并返回（**不做 round 定位、不跑 assert/capture**；记录的 `matched_by` 是 `inject`、`output_index` 是该条注入响应的序号、`request.count` 照常递增）；空 ⇒ 完全按现有 round 走。**不注入就零影响**，现有语义一字未改。
-2. `responses` 就是剧本 output 的形状（`content` / `reasoning` / `tool_calls` / `error` / `config` / `steps`），**push 时**就走与剧本相同的编译与静态校验：不合法当场 400 `mock_inject_invalid`（整批不入队），`when` 不允许（注入不看条件）。注入响应可以引用自己在 `steps` 里的 `wait.payload` 变量，但**不能引用 capture 变量**（没有 round，也就没有 capture）。
+2. `responses` 就是剧本 output 的形状（`content` / `reasoning` / `tool_calls` / `error` / `config` / `steps`），**push 时**就走与剧本相同的编译与静态校验：不合法当场 400 `mock_inject_invalid`（整批不入队），`when` 不允许（注入不看条件）。注入响应可以引用自己在 `steps` 里的 `wait.payload` 变量，但**不能引用 capture 变量**（没有 round，也就没有 capture）。系统 key 引用上的 `as: int` 同样可用（§7.5）。
 3. 并发安全：FIFO 出队（加锁），一条请求只消费一条；队列空了自动从注册表移除。
 4. **已知取舍**：按 script id 全局出队 —— 同一个剧本同时服务多房间/多 agent 时，注入响应会被「下一个到达的请求」拿走。用注入的用例请**独占一个 script id**（想按房间隔离就多配一个剧本文件）。
 5. 容量上限来自 server.yaml 的 `inject.*`（§2.2），超限 409 `mock_inject_limit_exceeded`，整批拒绝。

@@ -200,6 +200,10 @@ func compileUsageNumber(raw *model.Value, path string) (UsageNumber, error) {
 			return UsageNumber{}, &model.FieldError{Path: fieldPath(path),
 				Msg: "must be a non-negative integer or a system key reference; capture variables cannot be used in usage"}
 		}
+		if ref.As != "" {
+			return UsageNumber{}, &model.FieldError{Path: fieldPath(path),
+				Msg: "as: int is not supported in usage; usage numbers only accept an integer or a system key reference"}
+		}
 		compiled, err := CompileSystemKey(path, ref.Key, ref.Field, ref.Mode, ref.Path, true)
 		if err != nil {
 			return UsageNumber{}, &model.FieldError{Path: fieldPath(path), Msg: err.Error()}
