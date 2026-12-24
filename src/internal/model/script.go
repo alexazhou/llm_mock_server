@@ -43,6 +43,8 @@ type RoundInput struct {
 //
 // 单值形态用 Name（取第一个括号，或用 Group 指定第 N 个括号）；
 // 多值形态用 Vars（按顺序对应括号，数量必须与括号数一致）。
+// As 指定值类型：省略时保持原样（写了 regex 就是 string）；写 int 时把取到的值转成
+// 整数（JSON number），供 integer 类型的工具参数使用。
 type Capture struct {
 	Name  string   `yaml:"name"`
 	Vars  []string `yaml:"vars"`
@@ -52,6 +54,7 @@ type Capture struct {
 	Path  string   `yaml:"path"`
 	Regex string   `yaml:"regex"`
 	Group *int     `yaml:"group"`
+	As    string   `yaml:"as"`
 }
 
 // RoundOutput 是一个协议无关的输出声明。when 只出现在 outputs 候选项中。

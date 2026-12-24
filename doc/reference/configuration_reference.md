@@ -528,6 +528,10 @@ rounds:
         - key: request.body          # 多值形态：按顺序对应括号
           regex: 'roomName: (\S+)[\s\S]*?sessionId: (\S+)'
           vars: [room, session]
+        - name: job_id               # 取数字串并转成整数（见 §7.5）
+          key: request.body
+          regex: 'jobId: (\d+)'
+          as: int
     output:
       tool_calls:
         - name: send_chat_msg
@@ -541,6 +545,7 @@ rounds:
 - **变量只能整体替换一个字段的值**，不能拼进一段文本：`content: "房间 {var: room} 已收到"` **不支持**（会原样输出字面量）；
 - 单值形态用 `name`，默认取第 1 个括号，可用 `group: N` 指定第 N 个括号；多值形态用 `vars: [a, b, …]`，按顺序对应括号，数量必须与括号数一致；`vars` 与 `group` **不能同写**；
 - 省略 `regex` 时直接取该 key 的原始值（此时**不得**写 `vars` / `group`）；原值是什么类型就保留什么类型（数字仍是数字、对象仍是对象）；
+- `as: int` 把取到的值转成**整数**（JSON number，不带引号），供 integer 类型的工具参数使用；省略 `as` 时类型保持原样（写了 `regex` 就是字符串），详见 §7.5；
 - 可用位置：`content`、`reasoning`、`tool_calls[].arguments`（任意嵌套层级）、`error.message`、`error.param`；**`config.usage` 不支持**（那里只接受数字或系统 key 引用）；
 - 默认值只写在**使用处**：`{ var: room, default: general }`；取不到（整条正则不匹配、或可选组未参与匹配）且没写默认值 ⇒ 明确报错，点名变量、来源 key、正则；
 - `{ var: room }` 可以再带一个 `path`（JSONPath）取变量值的子字段：`{ var: gate, path: $.job_id }`，详见 §7.4；
@@ -555,6 +560,7 @@ rounds:
 - `group` 越界（超出括号数）；
 - `vars` 数量与括号数不一致；
 - `name` 与 `vars` 同时缺省或同时出现；省略 `regex` 时写了 `vars` / `group`；
+- `as` 写了 `int` 以外的值（只接受 `as: int`，报错 `capture only accepts as: int, got "…"`）；
 - 变量名非法（只允许 `^[A-Za-z_][A-Za-z0-9_]*$`，不允许点号 —— 因此天然不会与系统 key（`request.*` / `script.*` / `round.*`）重名）、同一 round 内重名；
 - **悬空引用**：`output` 里用了本轮没有声明的 `{var: …}`。
 
@@ -573,6 +579,33 @@ rounds:
 - 解析顺序：**变量没绑定**（含 payload 为 `null` 因而没绑定）或 **`path` 未命中**，这两种才算「取不到」——写了 `default` 就用 `default`；没写 `default` ⇒ `mock_output_prepare_error`，带 `path` 时报 `variable "gate" has no value at path $.job_id and no default`，不给 `path` 时沿用 `capture variable "gate" is not present in this request and has no default`；
 - `path` **命中但该处的值本身是 `null`** 时按原样返回 `null`（**不算**取不到，`default` 不生效）——与 `{key: …, path: …}` 读请求时的口径一致（null 是一个值，不是缺失）；
 - 加载期校验：`path` 语法非法会让剧本加载失败（`variable reference "gate": path: …`）；`{var: …}` 仍**不接受** `field` / `mode`（报错 `variable reference "…" does not accept field/mode`）。
+
+### 7.5 `as: int`：把捕获到的数字串变成整数
+
+正则（或直取）拿到的值默认是原样类型 —— 写了 `regex` 就是**字符串**，所以 `job_id: { var: job_id }` 输出的是 `"job_id":"3"`（带引号）。工具参数的 `integer` schema 不接受 `"3"`，这时给这条 capture 加 `as: int`：
+
+```yaml
+rounds:
+  - input:
+      capture:
+        - name: job_id
+          key: request.body
+          regex: 'jobId: (\d+)'
+          as: int                  # 取到的 "3" 变成整数 3
+    output:
+      tool_calls:
+        - name: finish_job
+          arguments:
+            job_id: { var: job_id }        # 序列化后是 "job_id":3（不带引号）
+```
+
+规则：
+
+- **只认十进制整数**：`3`、`-12` 可以；`007` 会规范成 `7`；`3.5`、`3x`、空串、超出 64 位整数范围的值都不行；
+- **多值形态（`vars`）下每个变量都按整数产出**；直取形态（省略 `regex`）也可以写 `as: int` —— 原值本来就是整数（如 `request.json_body` 的 `$.n` 是数字）保持整数，是数字串则转换，是布尔/对象/数组则报错；
+- **非法值明确报错，不静默变 0、也不回退成字符串**：返回 `mock_output_prepare_error`（500），`message` 形如 `capture variable "job_id": "3x" is not a base-10 integer (as: int)`，并带 `variable` / `value` / `as` 三个细节字段；超出范围时提示 `is out of range for a 64-bit integer`；
+- 正则没匹配上、或可选组未参与匹配，仍按**没取到**（missing）处理 —— 不报转换错，由使用处的 `default` 或缺失报错决定（与不写 `as` 时一致）；
+- 产出的整数按「值引用」口径使用：可整份写进 `tool_calls[].arguments` 的任意位置，也可再带 `path`（§7.4）；要求字符串的文本字段（`content` / `reasoning` / `error.message` / `error.param`）仍不接受非字符串。
 
 ## 8. 在 Round 内匹配 Output
 
@@ -861,7 +894,7 @@ rounds:
 | `mock_round_not_found` | 请求的 `output_count` 没有被任何 round 覆盖，且没有 `default` |
 | `mock_assertion_failed` | 顶层 assert 或该 round 的 `input.assert` 失败 |
 | `mock_output_not_found` | round 已命中，但 `outputs` 里没有一个 `when` 匹配 |
-| `mock_output_prepare_error` | 输出字段求值失败，例如 `{var: room}` 取不到值且没写 `default` |
+| `mock_output_prepare_error` | 输出字段求值失败，例如 `{var: room}` 取不到值且没写 `default`；`as: int` 的捕获值不是十进制整数（§7.5） |
 | `mock_output_count_unavailable` | 请求无法推导历史输出轮数（如只带 `previous_response_id` 的 Responses 请求） |
 | `mock_script_not_found` | URL 里的剧本 id 不存在（注意：路径形如 `/mock/<script-id>/v1/chat/completions`） |
 | `mock_wait_timeout` | `wait.signal` 写了 `on_timeout: error` 且等到超时（HTTP 504） |

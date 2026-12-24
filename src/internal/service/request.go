@@ -280,6 +280,14 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 			if err := capture.Evaluate(ctx, vars); err != nil {
 				ferr := model.NewFrameworkError(model.CodeOutputPrepareError, "capture evaluation failed")
 				ferr.WithDetails("error", err.Error())
+				// as: int 转换失败：报错点名变量、原值与 as，便于定位「抓到了什么」。
+				var valueErr *CaptureValueError
+				if errors.As(err, &valueErr) {
+					ferr.Message = valueErr.Error()
+					ferr.WithDetails("variable", valueErr.Variable)
+					ferr.WithDetails("value", valueErr.Raw)
+					ferr.WithDetails("as", valueErr.As)
+				}
 				recorder.setVars(vars)
 				return fail(withBase(ferr, ctx))
 			}

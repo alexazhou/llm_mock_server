@@ -1,8 +1,11 @@
 package service
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 
 	"gopkg.in/yaml.v3"
 
@@ -17,6 +20,9 @@ import (
 // 两类值来源决定变量类型：
 //   - 写了 regex：变量是 string（正则捕获）；
 //   - 省略 regex：直接取系统 key 的原始值，类型原样保留（可能是数字/布尔/对象/数组）。
+//
+// 写了 `as: int` 时，上述取到的值再转成整数（JSON number，内部用 utils.Number 保原文），
+// 供 integer 类型的工具参数使用；转换失败（不是十进制整数）明确报错，不回退字符串。
 
 // varNamePattern 是捕获变量名的合法形态；与 YAML key 的书写习惯一致。
 var varNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
@@ -38,6 +44,24 @@ type CompiledCapture struct {
 	Regex *regexp.Regexp
 	// Targets 是变量映射：正则形态每项带组号，直取形态恰好一项且 Group = -1。
 	Targets []CaptureTarget
+	// AsInt 为 true 表示 `as: int`：取到的值要转成整数（JSON number）。
+	AsInt bool
+}
+
+// CaptureValueError 表示「值取到了，但按 as 指定的类型转换失败」。
+// 调用方据此给出比「capture evaluation failed」更明确的报错（点名变量、原值与 as）。
+type CaptureValueError struct {
+	Variable string
+	// Raw 是原值的可读文本（字符串取原文，其他类型是 JSON 记号）。
+	Raw string
+	// As 是 as 的取值（目前只有 int）。
+	As string
+	// Reason 说明为什么转不成（不是十进制整数 / 超出 64 位范围 / 类型不支持）。
+	Reason string
+}
+
+func (e *CaptureValueError) Error() string {
+	return fmt.Sprintf("capture variable %q: %s (as: %s)", e.Variable, e.Reason, e.As)
 }
 
 // captureCompileError 是一条捕获声明的编译错误，Index 用于把错误定位回 YAML 序列项。
@@ -86,6 +110,10 @@ func compileCapture(basePath string, index int, item *model.Capture) (*CompiledC
 	if err != nil {
 		return nil, nil, err
 	}
+	asInt, err := captureAsInt(path, item.As)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	// name / vars 二选一。
 	hasName := item.Name != ""
@@ -108,7 +136,7 @@ func compileCapture(basePath string, index int, item *model.Capture) (*CompiledC
 		if err := validateVarName(path, item.Name); err != nil {
 			return nil, nil, err
 		}
-		return &CompiledCapture{Source: source, Targets: []CaptureTarget{{Name: item.Name, Group: -1}}},
+		return &CompiledCapture{Source: source, Targets: []CaptureTarget{{Name: item.Name, Group: -1}}, AsInt: asInt},
 			[]string{item.Name}, nil
 	}
 
@@ -135,7 +163,7 @@ func compileCapture(basePath string, index int, item *model.Capture) (*CompiledC
 		if err := validateVarName(path, item.Name); err != nil {
 			return nil, nil, err
 		}
-		return &CompiledCapture{Source: source, Regex: re, Targets: []CaptureTarget{{Name: item.Name, Group: group}}},
+		return &CompiledCapture{Source: source, Regex: re, Targets: []CaptureTarget{{Name: item.Name, Group: group}}, AsInt: asInt},
 			[]string{item.Name}, nil
 	}
 
@@ -156,7 +184,7 @@ func compileCapture(basePath string, index int, item *model.Capture) (*CompiledC
 		targets = append(targets, CaptureTarget{Name: name, Group: i + 1})
 		names = append(names, name)
 	}
-	return &CompiledCapture{Source: source, Regex: re, Targets: targets}, names, nil
+	return &CompiledCapture{Source: source, Regex: re, Targets: targets, AsInt: asInt}, names, nil
 }
 
 // validateVarName 校验变量名形态与保留前缀。
@@ -167,8 +195,54 @@ func validateVarName(path, name string) error {
 	return nil
 }
 
+// captureAsInt 校验 capture 的 as 字段：省略表示不转换，目前只接受 int。
+func captureAsInt(path, as string) (bool, error) {
+	switch as {
+	case "":
+		return false, nil
+	case "int":
+		return true, nil
+	default:
+		return false, fmt.Errorf("%s.as: capture only accepts as: int, got %q", path, as)
+	}
+}
+
+// captureInteger 把捕获到的值转成整数：成功时返回 utils.Number（JSON number，序列化
+// 后是裸数字），失败时返回 *CaptureValueError（点名变量、原值与 as）。
+// 只接受十进制整数字符串或本来就是整数文本的数字；小数、科学计数法、布尔、
+// 对象、数组一律报错——不静默变 0、也不回退成字符串。
+func captureInteger(variable, as string, raw any) (any, error) {
+	var text string
+	switch typed := raw.(type) {
+	case string:
+		text = typed
+	case utils.Number:
+		text = string(typed)
+	case json.Number:
+		text = typed.String()
+	case int:
+		return utils.Number(strconv.Itoa(typed)), nil
+	case int64:
+		return utils.Number(strconv.FormatInt(typed, 10)), nil
+	default:
+		kind := describeJSONValue(raw)
+		return nil, &CaptureValueError{Variable: variable, Raw: kind, As: as,
+			Reason: fmt.Sprintf("%s value cannot be converted to an integer", kind)}
+	}
+	number, err := strconv.ParseInt(text, 10, 64)
+	if err != nil {
+		reason := fmt.Sprintf("%q is not a base-10 integer", text)
+		if errors.Is(err, strconv.ErrRange) {
+			reason = fmt.Sprintf("%q is out of range for a 64-bit integer", text)
+		}
+		return nil, &CaptureValueError{Variable: variable, Raw: text, As: as, Reason: reason}
+	}
+	return utils.Number(strconv.FormatInt(number, 10)), nil
+}
+
 // Evaluate 执行一条捕获：命中即把变量写进 vars。捕获失败（整条正则不匹配、
 // 可选组未参与匹配）不报错，只是不写入（= missing），由使用处决定 default 或报错。
+// as: int 时取到的每个值都要能转成整数，转不了返回 *CaptureValueError。
 func (c *CompiledCapture) Evaluate(ctx *model.RequestContext, vars map[string]any) error {
 	value, found, err := c.Source.Read(ctx)
 	if err != nil {
@@ -178,7 +252,15 @@ func (c *CompiledCapture) Evaluate(ctx *model.RequestContext, vars map[string]an
 		return nil
 	}
 	if c.Regex == nil {
-		// 直取：原值类型保留。
+		// 直取：原值类型保留；as: int 时再转成整数。
+		if c.AsInt {
+			converted, err := captureInteger(c.Targets[0].Name, "int", value)
+			if err != nil {
+				return err
+			}
+			vars[c.Targets[0].Name] = converted
+			return nil
+		}
 		vars[c.Targets[0].Name] = value
 		return nil
 	}
@@ -200,6 +282,14 @@ func (c *CompiledCapture) Evaluate(ctx *model.RequestContext, vars map[string]an
 		}
 		start, end := match[2*target.Group], match[2*target.Group+1]
 		if start < 0 || end < 0 {
+			continue
+		}
+		if c.AsInt {
+			converted, err := captureInteger(target.Name, "int", text[start:end])
+			if err != nil {
+				return err
+			}
+			vars[target.Name] = converted
 			continue
 		}
 		vars[target.Name] = text[start:end]
