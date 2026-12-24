@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -101,7 +102,7 @@ func PrepareOutput(ctx *model.RequestContext, output *CompiledOutput, maxOutputB
 	if output.Content != nil {
 		text, err := output.Content.ResolveString("content", ctx)
 		if err != nil {
-			return nil, prepareFailure(err.Error(), ctx)
+			return nil, prepareValueFailure(err, ctx)
 		}
 		if text == "" {
 			return nil, prepareFailure("content must resolve to a non-empty string", ctx)
@@ -111,7 +112,7 @@ func PrepareOutput(ctx *model.RequestContext, output *CompiledOutput, maxOutputB
 	if output.Reasoning != nil {
 		text, err := output.Reasoning.ResolveString("reasoning", ctx)
 		if err != nil {
-			return nil, prepareFailure(err.Error(), ctx)
+			return nil, prepareValueFailure(err, ctx)
 		}
 		if text == "" {
 			return nil, prepareFailure("reasoning must resolve to a non-empty string", ctx)
@@ -122,7 +123,7 @@ func PrepareOutput(ctx *model.RequestContext, output *CompiledOutput, maxOutputB
 		call := &output.ToolCalls[i]
 		raw, err := call.Arguments.ResolveJSON(ctx)
 		if err != nil {
-			return nil, prepareFailure(fmt.Sprintf("tool_calls[%d].arguments: %v", i, err), ctx)
+			return nil, prepareValueFailure(fmt.Errorf("tool_calls[%d].arguments: %w", i, err), ctx)
 		}
 		prepared.ToolCalls = append(prepared.ToolCalls, PreparedToolCall{
 			ID:        call.ResolveID(ctx.Protocol),
@@ -137,7 +138,7 @@ func PrepareOutput(ctx *model.RequestContext, output *CompiledOutput, maxOutputB
 		}
 		message, ok, err := output.Error.ResolveMessage(ctx)
 		if err != nil {
-			return nil, prepareFailure(err.Error(), ctx)
+			return nil, prepareValueFailure(err, ctx)
 		}
 		if !ok || message == "" {
 			return nil, prepareFailure("error.message must resolve to a non-empty string", ctx)
@@ -145,7 +146,7 @@ func PrepareOutput(ctx *model.RequestContext, output *CompiledOutput, maxOutputB
 		protoErr.Message, protoErr.HasMessage = message, true
 		param, ok, err := output.Error.ResolveParam(ctx)
 		if err != nil {
-			return nil, prepareFailure(err.Error(), ctx)
+			return nil, prepareValueFailure(err, ctx)
 		}
 		protoErr.Param, protoErr.HasParam = param, ok
 		prepared.Error = protoErr
@@ -274,6 +275,24 @@ func prepareError(message string, _ *model.RequestContext) *model.FrameworkError
 // （script_id、protocol、request_count 等），保证 500 envelope 与其它错误一致。
 func prepareFailure(message string, ctx *model.RequestContext) *model.FrameworkError {
 	return prepareFailureOf(prepareError(message, ctx), ctx)
+}
+
+// prepareValueFailure 把动态值求值失败转成 prepare 失败；as: int 转换失败时把
+// 引用来源、原值与目标类型补进 details（其余错误只保留 message）。
+func prepareValueFailure(err error, ctx *model.RequestContext) *model.FrameworkError {
+	ferr := prepareFailure(err.Error(), ctx)
+	var valueErr *ValueAsError
+	if errors.As(err, &valueErr) {
+		if valueErr.Variable != "" {
+			ferr.WithDetails("variable", valueErr.Variable)
+		}
+		if valueErr.Key != "" {
+			ferr.WithDetails("key", valueErr.Key)
+		}
+		ferr.WithDetails("value", valueErr.Raw)
+		ferr.WithDetails("as", valueErr.As)
+	}
+	return ferr
 }
 
 func prepareFailureOf(ferr *model.FrameworkError, ctx *model.RequestContext) *model.FrameworkError {

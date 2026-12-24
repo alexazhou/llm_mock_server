@@ -379,7 +379,7 @@ func hasSystemKeyLeaf(n *yaml.Node) bool {
 			switch n.Content[i].Value {
 			case "key":
 				hasKey = true
-			case "field", "mode", "path", "default":
+			case "field", "mode", "path", "default", "as":
 			default:
 				onlyRefFields = false
 			}
