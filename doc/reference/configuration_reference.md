@@ -604,7 +604,7 @@ rounds:
 - **只认十进制整数**：`3`、`-12` 可以；`007` 会规范成 `7`；`3.5`、`3x`、空串、超出 64 位整数范围的值都不行；
 - **多值形态（`vars`）下每个变量都按整数产出**；直取形态（省略 `regex`）也可以写 `as: int` —— 原值本来就是整数（如 `request.json_body` 的 `$.n` 是数字）保持整数，是数字串则转换，是布尔/对象/数组则报错；
 - **非法值明确报错，不静默变 0、也不回退成字符串**：返回 `mock_output_prepare_error`（500），`message` 形如 `capture variable "job_id": "3x" is not a base-10 integer (as: int)`，并带 `variable` / `value` / `as` 三个细节字段；超出范围时提示 `is out of range for a 64-bit integer`；
-- 正则没匹配上、或可选组未参与匹配，仍按**没取到**（missing）处理 —— 不报转换错，由使用处的 `default` 或缺失报错决定（与不写 `as` 时一致）；
+- 正则没匹配上、或可选组未参与匹配，仍按**没取到**（missing）处理 —— 不报转换错：使用处写了 `{var: job_id, default: 0}` 就**用 `default`**（后端启动的探针请求这类「请求里没有 id」的场景靠这一条走通，不会变成 `mock_output_prepare_error`）；没写 `default` 时保持既有的缺失报错（`capture variable "…" is not present in this request and has no default`）。写不写 `as` 都是这个口径；
 - 产出的整数按「值引用」口径使用：可整份写进 `tool_calls[].arguments` 的任意位置，也可再带 `path`（§7.4）；要求字符串的文本字段（`content` / `reasoning` / `error.message` / `error.param`）仍不接受非字符串。
 
 ## 8. 在 Round 内匹配 Output

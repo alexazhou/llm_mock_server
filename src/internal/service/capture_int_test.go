@@ -184,6 +184,58 @@ rounds:
 	}
 }
 
+// TestCaptureAsIntRegexMissUsesDefault 验证整条正则没命中（capture 未取到值）时：
+// 有 default 就用 default（不报转换错），没 default 保持既有缺失报错语义。
+func TestCaptureAsIntRegexMissUsesDefault(t *testing.T) {
+	withDefault := `version: 1
+id: api
+rounds:
+  - input:
+      capture:
+        - name: job_id
+          key: request.body
+          regex: 'jobId: (\d+)'
+          as: int
+    output:
+      tool_calls:
+        - name: finish_job
+          arguments:
+            job_id: {var: job_id, default: 0}
+`
+	executor := newExecutor(t, "", map[string]string{"api.yaml": withDefault})
+	body, err := runOpenAI(t, executor, "api", captureBody(`no id here`))
+	if err != nil {
+		t.Fatalf("execute: %v", err)
+	}
+	if !strings.Contains(body, `\"job_id\":0`) {
+		t.Fatalf("default must be used when the capture regex misses, got %q", body)
+	}
+	if strings.Contains(body, `\"job_id\":\"0\"`) {
+		t.Fatalf("default 0 written as literal must stay a number in JSON, got %q", body)
+	}
+
+	withoutDefault := `version: 1
+id: api
+rounds:
+  - input:
+      capture:
+        - name: job_id
+          key: request.body
+          regex: 'jobId: (\d+)'
+          as: int
+    output:
+      content: {var: job_id}
+`
+	executor = newExecutor(t, "", map[string]string{"api.yaml": withoutDefault})
+	_, err = runOpenAI(t, executor, "api", captureBody(`no id here`))
+	if err == nil {
+		t.Fatal("expected an error when a captured variable is missing without default")
+	}
+	if !strings.Contains(err.Error(), `capture variable "job_id" is not present`) {
+		t.Fatalf("error %q must keep the existing missing-variable message", err.Error())
+	}
+}
+
 // TestCaptureAsIntRejectsNonInteger 验证非法值明确报错（不静默变 0、不回退字符串）。
 func TestCaptureAsIntRejectsNonInteger(t *testing.T) {
 	executor := newExecutor(t, "", map[string]string{"api.yaml": captureIntScript("          as: int\n")})
