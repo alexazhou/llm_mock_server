@@ -620,7 +620,7 @@ limit: { key: request.json_body, path: $.limit, as: int, default: 20 }
 - 加载期校验（任一不满足 ⇒ 剧本加载失败）：
   - `as` 只接受 `int`：其他取值报 `as: only "int" is supported, got "…"`；非字符串或空串直接被拒（`system key reference field "as" must be a non-empty string`）；
   - **纯字符串槽位拒绝 `as: int`**：`content`、`reasoning`、`error.message`、`error.param` 固定要求字符串，写 `as: int` 报 `as: int is not allowed here: this field requires a string`；`config.usage` 也不支持（`as: int is not supported in usage`）；
-  - `as: int` 与 `default` 同写时，`default` 必须已经是整数：`default: 20` 可以，`default: "none"` / `1.5` / `true` 报 `default: with as: int the default must be an integer, got …`；
+  - `as: int` 与 `default` 同写时，`default` 必须已经是整数：`default: 20` 可以，`default: "none"` / `1.5` / `true` 报 `default: with as: int the default must be an integer, got …`；**整数文本形态的 `default` 同样接受并被规范成整数**（`default: "20"` 与 `default: 20` 等价，输出同一个整数 20；`default: "007"` 规范成 `7`，文本口径同本节上面的「允许的输入」：可选正负号 + 十进制数字），非整数文本（如 `default: "3x"`）仍报上面这个错；
   - `input.capture` **不接受** `as` 字段（转换不在捕获阶段做）；
 - 只有真正被选中的 output 分支才会触发转换：`when` 没命中的候选里写了会失败的 `as: int` 引用，不会让本次请求失败；
 - `/_test/inject.json` 动态注入的响应走同一套编译与求值，语法与上述校验完全一致（注入响应里可以用 `{ key: …, as: int }`）。
