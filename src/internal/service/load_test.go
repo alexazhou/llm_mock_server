@@ -73,6 +73,7 @@ func TestLoadRejectsInvalidScripts(t *testing.T) {
 		{"multi document", "version: 1\nid: a\nrounds:\n  - output: {}\n---\nversion: 1\nid: b\n", "more than one YAML document"},
 		{"version 2", "version: 2\nid: a\nrounds:\n  - output: {}\n", "version must be the integer 1"},
 		{"uppercase id", "version: 1\nid: Hello\nrounds:\n  - output: {}\n", "must match"},
+		{"reserved id auto", "version: 1\nid: auto\nrounds:\n  - output: {}\n", "reserved for model-based routing"},
 		{"missing rounds", "version: 1\nid: a\n", "rounds is required"},
 		{"empty rounds", "version: 1\nid: a\nrounds: []\n", "rounds must be a non-empty list"},
 		{"null rounds", "version: 1\nid: a\nrounds:\n", "must not be null"},
@@ -121,6 +122,31 @@ func TestLoadRejectsDuplicateID(t *testing.T) {
 	})
 	if _, err := Load(configPath); err == nil || !strings.Contains(err.Error(), "duplicate script id") {
 		t.Fatalf("expected duplicate id error, got %v", err)
+	}
+}
+
+// TestLoadRejectsReservedAutoScriptID 锁死保留字 id: auto：加载期直接报错，
+// 错误指出保留字原因、文件名与行号（id 在 YAML 第 2 行），并指向 id 字段。
+func TestLoadRejectsReservedAutoScriptID(t *testing.T) {
+	configPath := writeFixture(t, "", map[string]string{
+		"reserved.yaml": "version: 1\nid: auto\nrounds:\n  - output:\n      content: hi\n",
+	})
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("script with id: auto must fail the load (reserved for /mock/auto/v1/...)")
+	}
+	posErr, ok := err.(*utils.PositionError)
+	if !ok {
+		t.Fatalf("expected *utils.PositionError with position, got %T: %v", err, err)
+	}
+	if posErr.Path != "id" || posErr.Line != 2 {
+		t.Fatalf("expected id at line 2, got path=%q line=%d (%v)", posErr.Path, posErr.Line, err)
+	}
+	if !strings.Contains(err.Error(), "reserved.yaml:2") {
+		t.Fatalf("error must carry file:line, got %q", err.Error())
+	}
+	if !strings.Contains(err.Error(), `id "auto" is reserved for model-based routing (/mock/auto/v1/...)`) {
+		t.Fatalf("error must name the reserved reason, got %q", err.Error())
 	}
 }
 
@@ -238,6 +264,13 @@ func TestSemanticErrorsCarryNodePosition(t *testing.T) {
 			name:      "id regex",
 			script:    "version: 1\nid: Bad-ID\nrounds:\n  - output: {}\n",
 			wantInMsg: `id "Bad-ID" must match`,
+			wantPath:  "id",
+		},
+		{
+			// auto 是 /mock/auto/v1/... 的保留路由标识：任何剧本不得声明 id: auto。
+			name:      "reserved id auto",
+			script:    "version: 1\nid: auto\nrounds:\n  - output: {}\n",
+			wantInMsg: `id "auto" is reserved for model-based routing (/mock/auto/v1/...)`,
 			wantPath:  "id",
 		},
 		{

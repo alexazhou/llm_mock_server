@@ -72,7 +72,7 @@ round 允许 range 和 default（二者互斥，见 §6.0）。input 允许 asse
 
 | 结构 | 只负责什么 | 不负责什么 |
 |---|---|---|
-| id | 剧本标识和自动 URL | 不表示模型名或协议 |
+| id | 剧本标识和自动 URL（在保留路由 `/mock/auto/v1/...` 下同时用于匹配请求体的 `model`，见 §2.3.1；`auto` 不可用作 id） | 不决定协议（协议由 URL 选择） |
 | config | 请求运行限制，以及所有 output 共用的输出默认值 | 不包含断言或输出内容 |
 | assert | 使用系统 key 检查本轮输入 | 不选择分支或跳轮 |
 | round.input | 可选；校验已经根据 output_count 定位到的请求 | 不参与 round 选择，不允许返回内容 |
@@ -134,6 +134,23 @@ scripts_dir 按相对路径字典序递归加载扩展名为 `.yaml` 或 `.yml` 
 
 框架只根据 URL 选择协议，不检查 header 或 JSON 字段来猜测协议。请求 body 不符合 URL 对应协议时返回 `mock_protocol_invalid`，不尝试其他适配器，也不执行 output。三个入口共用 rounds 和配置，但分别维护 request.count。
 
+#### 2.3.1 `/mock/auto/v1/...`：按请求 `model` 路由剧本
+
+一个 Provider 下挂多个 `model`、想让每个角色各用一个独立剧本文件时，把 URL 里的剧本 id 写成保留标识 `auto`：
+
+| URL | request.protocol | 行为 |
+|---|---|---|
+| `/mock/auto/v1/chat/completions` | openai | 按 OpenAI Chat 协议解析，再按请求体 `model` 选剧本 |
+| `/mock/auto/v1/messages` | anthropic | 按 Anthropic Messages 协议解析，再按请求体 `model` 选剧本 |
+| `/mock/auto/v1/responses` | responses | 按 OpenAI Responses 协议解析，再按请求体 `model` 选剧本 |
+
+- 顺序固定：读 body → 协议解析（得到 `request.model`）→ 用 `model` 当剧本 id 找 `id == model` 的已注册剧本 → 其后的注入队列、round 定位、断言、`input.capture`、`request.count`、输出匹配与显式路由完全同一套逻辑；计数与 `active_requests` 都记在解析出的那个剧本名下（协议仍按 URL 选）。capture 记录与错误响应顶层/诊断里的 `script_id` 也是解析出的剧本名；还没解析出剧本（读 body 失败、协议解析失败）或 `model` 未命中时，`script_id` 记 `auto`（未命中时记请求的 `model` 名）。
+- `model` 未命中任何已注册剧本 ⇒ 404 `mock_script_not_found`（`message` 为 `script <model> is not registered`；响应顶层 `script_id` 是请求的 `model` 名），不会回退到其它剧本。
+- 读 body 之前还没有目标剧本：`max_body_bytes` 与 `read_body_timeout` 用 `server.yaml` 的服务级默认（不取某个剧本的 `config`）；全局 `max_active_requests` 仍在读 body 之前占用，而目标剧本的 `active_requests` 在命中目标剧本之后才占用（显式路由 `/mock/<id>/v1/...` 的时机不变，仍在读 body 之前）。
+- 管理接口仍按具体剧本 id 操作：`/_test/inject.json` 要写 `{"script_id": "<具体剧本 id>"}`（`auto` 不是注册剧本，`script_id: "auto"` 被拒 `mock_inject_invalid`），`/_test/scripts/<script_id>/counter.json` 同理读具体剧本。
+- `auto` 是**保留字**：任何剧本写 `id: auto` 都在 `validate` / `serve` 加载期直接报错 `id "auto" is reserved for model-based routing (/mock/auto/v1/...)`（带文件名与行号）。
+- `GET /_test/scripts.json` 与 `mock-server scripts` 仍只列真实剧本（不列虚拟的 `auto`）；非 `POST` 打 `auto` 路由同样返回 405 `mock_method_not_allowed`。
+
 ## 3. 系统内置 key
 
 系统 key 由框架提供，剧本不能创建、修改或覆盖。key 读取结果保留原始类型，不进行字符串插值。
@@ -190,7 +207,7 @@ request.count 是按 script.id 和 request.protocol 隔离的服务端计数器�
 
 读取失败、协议解析失败、round 不存在或输入断言失败的请求不计数。计数分配后，即使没有 output 匹配、输出返回错误、连接挂起或以 `end.mode: abort` 强制断连，该次数也已经消耗。同一剧本、同一协议的并发请求获得互不重复的 count，但响应完成顺序不保证与 count 一致；依赖精确次数的测试不得并发调用同一个协议 URL。
 
-只有进入三个 `/mock/{id}/v1/...` 协议 URL 之一并通过上述准备阶段的剧本请求参与计数。health、capture、counter 管理请求、全局 OPTIONS 和未匹配路径都不参与任何剧本的 request.count。
+只有进入三个 `/mock/{id}/v1/...` 协议 URL 之一（或 `/mock/auto/v1/...` 并按 `model` 命中某个剧本，见 §2.3.1）并通过上述准备阶段的剧本请求参与计数；经 auto 路由时计在解析出的那个剧本名下。health、capture、counter 管理请求、全局 OPTIONS、`model` 未命中任何剧本的 auto 请求和未匹配路径都不参与任何剧本的 request.count。
 
 三个协议计数器在进程启动并加载剧本时都为 0。counter reset 一次重置该剧本的三个计数器，并且只允许在该剧本没有活动请求时执行，避免生成重复 count。capture clear 与 counter reset 相互独立。管理接口及并发实现由技术设计定义。
 
@@ -914,7 +931,7 @@ rounds:
 | `mock_output_not_found` | round 已命中，但 `outputs` 里没有一个 `when` 匹配 |
 | `mock_output_prepare_error` | 输出字段求值失败，例如 `{var: room}` 取不到值且没写 `default`；或 `as: int` 转换失败（取到的值不是十进制整数，`details` 带 `variable`/`key`、`value`、`as`，见 §7.5） |
 | `mock_output_count_unavailable` | 请求无法推导历史输出轮数（如只带 `previous_response_id` 的 Responses 请求） |
-| `mock_script_not_found` | URL 里的剧本 id 不存在（注意：路径形如 `/mock/<script-id>/v1/chat/completions`） |
+| `mock_script_not_found` | URL 里的剧本 id 不存在（路径形如 `/mock/<script-id>/v1/chat/completions`）；或 `/mock/auto/v1/...` 下请求的 `model` 没有对应 id 的剧本（此时响应顶层 `script_id` 是请求的 `model` 名，见 §2.3.1） |
 | `mock_wait_timeout` | `wait.signal` 写了 `on_timeout: error` 且等到超时（HTTP 504） |
 | `mock_inject_invalid` | 注入的响应不合法（不是 output 结构、写了 `when`、字段/引用/等待步骤的静态校验没过等），push 时当场返回 400，不静默丢弃 |
 | `mock_inject_limit_exceeded` | 超过 `inject.max_queues` / `inject.max_responses_per_queue` / `inject.max_response_bytes`，或 inject 请求体本身超过这两个值的乘积（409），整批拒绝、已排队的不受影响 |

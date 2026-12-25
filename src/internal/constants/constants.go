@@ -32,6 +32,10 @@ const (
 // ScriptIDPattern 是剧本 id 的合法形式。
 const ScriptIDPattern = `^[a-z0-9][a-z0-9_-]{0,63}$`
 
+// AutoScriptID 是按请求 model 字段动态路由剧本的保留路由标识。
+// 任何剧本 YAML 不得将 id 声明为 "auto"。
+const AutoScriptID = "auto"
+
 // 剧本与 server 配置的内置默认值（省略字段时使用）。
 const (
 	DefaultMaxBodyBytes         int64 = 8388608

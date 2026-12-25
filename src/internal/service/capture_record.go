@@ -45,6 +45,16 @@ func (rec *requestRecorder) setBody(body []byte, parsed any) {
 	rec.capture.SetBody(rec.record, body, parsed)
 }
 
+// setScriptID 在 /mock/auto 解析出 request.model 后更新记录归属的 script_id。
+func (rec *requestRecorder) setScriptID(scriptID string) {
+	if rec == nil {
+		return
+	}
+	rec.update(func(r *CaptureRecord) {
+		r.ScriptID = scriptID
+	})
+}
+
 // setRoundOutcome 记录 request.output_count、round.index / round_def 与 matched_by。
 // roundIndex/roundDef 为 0 表示尚未定位；matchedBy 为空表示本轮还没走到定位。
 func (rec *requestRecorder) setRoundOutcome(outputCount, roundIndex, roundDef int, matchedBy string) {

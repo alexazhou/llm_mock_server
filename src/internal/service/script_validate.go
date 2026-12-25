@@ -209,6 +209,12 @@ func ValidateScriptSemantics(file string, doc *yaml.Node, script *model.Script) 
 		return utils.NewPositionError(file, idNode, "id",
 			fmt.Sprintf("id %q must match %s", script.ID, constants.ScriptIDPattern))
 	}
+	// auto 是保留路由标识（/mock/auto/v1/... 按请求 model 动态选剧本），
+	// 不允许任何剧本把 id 声明成它，否则会与「id == request.model」的寻址撞名。
+	if script.ID == constants.AutoScriptID {
+		return utils.NewPositionError(file, idNode, "id",
+			fmt.Sprintf("id %q is reserved for model-based routing (/mock/auto/v1/...)", script.ID))
+	}
 
 	if err := model.ValidateScriptConfig(script.Config); err != nil {
 		return locateFieldError(file, firstNonNil(utils.Lookup(root, "config"), root), "config", err)

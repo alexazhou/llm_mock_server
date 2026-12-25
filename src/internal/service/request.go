@@ -10,6 +10,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/alexazhou/llm_mock_server/internal/constants"
 	"github.com/alexazhou/llm_mock_server/internal/model"
 )
 
@@ -132,15 +133,24 @@ type ExecutionResult struct {
 
 // Execute 处理一次剧本请求。成功时返回持有活动租约的 Execution，调用方必须写完
 // 响应后 Release；失败时返回框架错误，capture 记录已结束且租约已释放。
+// scriptID 为 constants.AutoScriptID 时走保留路由 /mock/auto/v1/...：读完 body 后
+// 按请求体的 model 字段解析目标剧本（id == request.model），其余流水线完全复用。
 func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, protocol string) (*Execution, *model.FrameworkError) {
 	requestID := newRequestID()
 	recorder := newRequestRecorder(e.Capture, r, requestID, scriptID, protocol)
 
-	script, ok := e.Loaded.Compiled[scriptID]
-	if !ok {
-		ferr := model.NewFrameworkError(model.CodeScriptNotFound, "script "+scriptID+" is not registered")
-		recorder.finish("framework_error", ferr, 0, "script_not_found")
-		return nil, ferr
+	// 显式剧本路由在入口就确定剧本；auto 保留路由要读完 body 解析出 request.model
+	// 之后才知道目标剧本，所以这里只对显式路由做静态预检。
+	auto := scriptID == constants.AutoScriptID
+	var script *CompiledScript
+	if !auto {
+		var ok bool
+		script, ok = e.Loaded.Compiled[scriptID]
+		if !ok {
+			ferr := model.NewFrameworkError(model.CodeScriptNotFound, "script "+scriptID+" is not registered")
+			recorder.finish("framework_error", ferr, 0, "script_not_found")
+			return nil, ferr
+		}
 	}
 
 	// 容量控制必须在读取 body 之前：满则直接 503，不分配 request.count。
@@ -155,15 +165,19 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 		return nil, ferr
 	}
 
-	counters := e.Counters.For(scriptID)
-	if counters == nil {
-		counters = NewScriptCounters()
+	// 显式路由必须在读取 body 之前占用该剧本的 active_requests（既有判据不变）；
+	// auto 路由要等解析出 request.model 才能确定剧本，故占用推迟到解析命中之后。
+	var counters *ScriptCounters
+	if !auto {
+		counters = e.scriptCounters(scriptID)
+		counters.Acquire()
 	}
-	counters.Acquire()
 
 	execution := &Execution{recorder: recorder}
 	execution.release = func() {
-		counters.Release()
+		if counters != nil {
+			counters.Release()
+		}
 		e.Capacity.Release()
 	}
 	// 失败路径统一收口：结束 capture 记录、释放租约后再返回。
@@ -185,7 +199,13 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 		Query:     r.URL.Query(),
 	}
 
-	limit, timeout := e.bodyLimits(script.Script)
+	// auto 路由在解析出 request.model 之前还没有目标剧本，body 上限与读取时限
+	// 用 server.yaml 的服务级默认（bodyLimits(nil)）。
+	var scriptConfig *model.Script
+	if script != nil {
+		scriptConfig = script.Script
+	}
+	limit, timeout := e.bodyLimits(scriptConfig)
 	body, ferr := readRequestBody(w, r, limit, timeout)
 	if ferr != nil {
 		return fail(withBase(ferr, ctx))
@@ -208,6 +228,24 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 	ctx.Parsed = true
 	ctx.OutputCount = parsed.OutputCount
 	ctx.RoundInput = parsed.RoundInput
+
+	// auto 路由：按请求体的 model 字段找 id == model 的剧本（一个 Provider 下挂多个
+	// model、一人一个独立剧本文件）。先把 capture 记录与诊断里的 script_id 换成实际
+	// 剧本名，再绑定该剧本的 active_requests 租约；未命中 ⇒ 404（script_id 仍记 model）。
+	if auto {
+		resolvedID := parsed.Model
+		recorder.setScriptID(resolvedID)
+		ctx.ScriptID = resolvedID
+		resolved, ok := e.Loaded.Compiled[resolvedID]
+		if !ok {
+			ferr := model.NewFrameworkError(model.CodeScriptNotFound, "script "+resolvedID+" is not registered")
+			return fail(withBase(ferr, ctx))
+		}
+		script = resolved
+		scriptID = resolvedID
+		counters = e.scriptCounters(scriptID)
+		counters.Acquire()
+	}
 
 	// 前导 wait.signal 期间请求上下文结束时的收口：与写入阶段的客户端取消同口径。
 	cancelWait := func() (*Execution, *model.FrameworkError) {
@@ -321,6 +359,15 @@ func (e *Executor) Execute(w http.ResponseWriter, r *http.Request, scriptID, pro
 		Prepared:     prepared,
 	}
 	return execution, nil
+}
+
+// scriptCounters 返回剧本的计数状态；注册表里查不到时给一个临时状态，
+// 保证 Acquire 与 Release 始终配对（与改造前对未知 id 的处理一致）。
+func (e *Executor) scriptCounters(scriptID string) *ScriptCounters {
+	if counters := e.Counters.For(scriptID); counters != nil {
+		return counters
+	}
+	return NewScriptCounters()
 }
 
 // bodyLimits 按剧本 config → server.config 默认值解析 body 上限与读取时限。

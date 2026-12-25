@@ -2,11 +2,13 @@ package service
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 
+	"github.com/alexazhou/llm_mock_server/internal/constants"
 	"github.com/alexazhou/llm_mock_server/internal/model"
 )
 
@@ -316,4 +318,192 @@ func TestCountersResetRequiresNoActiveRequests(t *testing.T) {
 		t.Fatal("reset must fail while a request is active")
 	}
 	counters.Release()
+}
+
+// ---- /mock/auto：按请求体 model 路由剧本（need_improve_2 §一） ----
+
+const autoLeaseAliceScript = `version: 1
+id: alice
+rounds:
+  - outputs:
+      - when:
+          - name: first_call
+            key: request.count
+            op: eq
+            expected: 1
+        content: alice-1
+      - content: alice-later
+`
+
+const autoLeaseBobScript = `version: 1
+id: bob
+rounds:
+  - output:
+      content: bob reply
+`
+
+// TestAutoRouteResolvesScriptFromModel 锁定 service 层 auto 流水线：目标剧本由
+// request.model 解析，执行结果与计数都归属到解析出的具体剧本；未命中的 model
+// 返回 404 mock_script_not_found（details.script_id = model 名）且释放容量租约。
+func TestAutoRouteResolvesScriptFromModel(t *testing.T) {
+	executor := newExecutor(t, "", map[string]string{
+		"alice.yaml": autoLeaseAliceScript,
+		"bob.yaml":   autoLeaseBobScript,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/mock/auto/v1/chat/completions",
+		bytes.NewBufferString(`{"model":"alice","messages":[{"role":"user","content":"hi"}]}`))
+	execution, ferr := executor.Execute(httptest.NewRecorder(), req, constants.AutoScriptID, "openai")
+	if ferr != nil {
+		t.Fatalf("auto request with model=alice must succeed: %v", ferr)
+	}
+	if execution.ScriptID != "alice" || execution.RequestCount != 1 || execution.OutputIndex != 0 {
+		t.Fatalf("unexpected auto execution result: %+v", *execution.ExecutionResult)
+	}
+	// 命中目标剧本后必须在响应写完前一直持有它的 active_requests 租约。
+	if active := executor.Counters.For("alice").Active(); active != 1 {
+		t.Fatalf("auto request must hold the resolved script's active_requests lease: active=%d", active)
+	}
+	if executor.Counters.For(constants.AutoScriptID) != nil {
+		t.Fatalf("the virtual auto id must not own counters: %#v", executor.Counters.For(constants.AutoScriptID))
+	}
+	execution.Release()
+	if active := executor.Counters.For("alice").Active(); active != 0 {
+		t.Fatalf("alice active_requests after release = %d, want 0", active)
+	}
+
+	if _, ferr := executeAuto(executor, `{"model":"bob","messages":[{"role":"user","content":"hi"}]}`); ferr != nil {
+		t.Fatalf("auto request with model=bob must succeed: %v", ferr)
+	}
+	if counts := executor.Counters.For("bob").Counts(); counts["openai"] != 1 {
+		t.Fatalf("bob counts = %#v, want openai=1", counts)
+	}
+	if counts := executor.Counters.For("alice").Counts(); counts["openai"] != 1 {
+		t.Fatalf("alice counts must stay 1 after a bob request: %#v", counts)
+	}
+
+	_, ferr = executeAuto(executor, `{"model":"ghost","messages":[{"role":"user","content":"hi"}]}`)
+	if ferr == nil || ferr.Code != model.CodeScriptNotFound || ferr.Status != http.StatusNotFound {
+		t.Fatalf("unknown model must return 404 mock_script_not_found, got %v", ferr)
+	}
+	if ferr.Message != "script ghost is not registered" {
+		t.Fatalf("message = %q, want %q", ferr.Message, "script ghost is not registered")
+	}
+	if ferr.Details["script_id"] != "ghost" {
+		t.Fatalf("details.script_id = %v, want the requested model name", ferr.Details["script_id"])
+	}
+	if active := executor.Capacity.Active(); active != 0 {
+		t.Fatalf("global capacity must be released after the 404: active=%d", active)
+	}
+}
+
+// executeAuto 直接驱动 Executor 的 auto 路由（不经过 HTTP 路由表）。
+func executeAuto(executor *Executor, body string) (*ExecutionResult, *model.FrameworkError) {
+	rec := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/mock/auto/v1/chat/completions", bytes.NewBufferString(body))
+	execution, ferr := executor.Execute(rec, request, constants.AutoScriptID, "openai")
+	if ferr != nil {
+		return nil, ferr
+	}
+	result := execution.ExecutionResult
+	execution.Release()
+	return result, nil
+}
+
+// blockingBody 是可控阻塞的请求体：首次 Read 时关闭 started，直到 release 才返回数据。
+type blockingBody struct {
+	data    []byte
+	started chan struct{}
+	release chan struct{}
+	once    sync.Once
+	offset  int
+}
+
+func newBlockingBody(t *testing.T, data string) *blockingBody {
+	t.Helper()
+	return &blockingBody{data: []byte(data), started: make(chan struct{}), release: make(chan struct{})}
+}
+
+func (b *blockingBody) Read(p []byte) (int, error) {
+	b.once.Do(func() { close(b.started) })
+	<-b.release
+	if b.offset >= len(b.data) {
+		return 0, io.EOF
+	}
+	n := copy(p, b.data[b.offset:])
+	b.offset += n
+	return n, nil
+}
+
+func (b *blockingBody) Close() error { return nil }
+
+// TestActiveRequestsLeaseTimingForExplicitAndAutoRoutes 锁定两条租约时机：
+// 显式路由 /mock/<id>/v1/... 仍在读完 body 之前就占用该剧本的 active_requests
+// （既有判据不变）；auto 路由在解析出 request.model 之前还不知道目标剧本，故读
+// body 期间不占用，命中目标剧本后才占用。
+func TestActiveRequestsLeaseTimingForExplicitAndAutoRoutes(t *testing.T) {
+	executor := newExecutor(t, "version: 1\nruntime:\n  max_active_requests: 8\n", map[string]string{
+		"alice.yaml": autoLeaseAliceScript,
+		"bob.yaml":   autoLeaseBobScript,
+	})
+	body := `{"model":"alice","messages":[{"role":"user","content":"hi"}]}`
+
+	run := func(scriptID, path string) (*blockingBody, chan *ExecutionResult, chan *model.FrameworkError) {
+		blocking := newBlockingBody(t, body)
+		request := httptest.NewRequest(http.MethodPost, path, blocking)
+		results := make(chan *ExecutionResult, 1)
+		errs := make(chan *model.FrameworkError, 1)
+		go func() {
+			execution, ferr := executor.Execute(httptest.NewRecorder(), request, scriptID, "openai")
+			if ferr != nil {
+				errs <- ferr
+				return
+			}
+			result := execution.ExecutionResult
+			execution.Release()
+			results <- result
+		}()
+		<-blocking.started
+		return blocking, results, errs
+	}
+
+	// ① 显式路由：body 还没读完，alice 的 active_requests 已 +1。
+	blocking, results, errs := run("alice", "/mock/alice/v1/chat/completions")
+	if active := executor.Counters.For("alice").Active(); active != 1 {
+		t.Fatalf("explicit route must hold active_requests before the body is read: active=%d", active)
+	}
+	close(blocking.release)
+	select {
+	case ferr := <-errs:
+		t.Fatalf("explicit request failed: %v", ferr)
+	case result := <-results:
+		if result.ScriptID != "alice" || result.RequestCount != 1 {
+			t.Fatalf("unexpected explicit result: %+v", result)
+		}
+	}
+	if active := executor.Counters.For("alice").Active(); active != 0 {
+		t.Fatalf("alice active_requests after release = %d, want 0", active)
+	}
+
+	// ② auto 路由：读 body 期间还没解析出 model ⇒ 不占用任何剧本的 active_requests；
+	//    解析命中 alice 后才占用，并在释放后归零。
+	blocking, results, errs = run(constants.AutoScriptID, "/mock/auto/v1/chat/completions")
+	if active := executor.Counters.For("alice").Active(); active != 0 {
+		t.Fatalf("auto route must not hold script active_requests before request.model is parsed: active=%d", active)
+	}
+	if active := executor.Capacity.Active(); active != 1 {
+		t.Fatalf("auto route must hold global capacity while reading the body: active=%d", active)
+	}
+	close(blocking.release)
+	select {
+	case ferr := <-errs:
+		t.Fatalf("auto request failed: %v", ferr)
+	case result := <-results:
+		if result.ScriptID != "alice" || result.RequestCount != 2 {
+			t.Fatalf("unexpected auto result: %+v", result)
+		}
+	}
+	if active := executor.Counters.For("alice").Active(); active != 0 {
+		t.Fatalf("alice active_requests after auto release = %d, want 0", active)
+	}
 }

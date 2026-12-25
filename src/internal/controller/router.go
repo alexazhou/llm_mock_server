@@ -18,10 +18,12 @@ type Route struct {
 	Protocol string
 }
 
-// Routes 返回按剧本 id 字典序排列的全部协议路由。文件名与目录层级不参与寻址。
+// Routes 返回全部协议路由：先按剧本 id 字典序排列注册表中的静态剧本路由，
+// 再固定追加保留路由 /mock/auto/v1/...（按请求 model 动态路由剧本，见
+// constants.AutoScriptID；它不是注册表里的剧本，也不出现在 scripts 列表里）。
 func Routes(reg *model.Registry) []Route {
 	entries := reg.Entries()
-	routes := make([]Route, 0, len(entries)*3)
+	routes := make([]Route, 0, len(entries)*3+3)
 	for _, entry := range entries {
 		urls := model.URLsFor(entry.Script.ID)
 		routes = append(routes,
@@ -30,6 +32,12 @@ func Routes(reg *model.Registry) []Route {
 			Route{Path: urls.Responses, ScriptID: entry.Script.ID, Protocol: constants.ProtocolResponses},
 		)
 	}
+	autoURLs := model.URLsFor(constants.AutoScriptID)
+	routes = append(routes,
+		Route{Path: autoURLs.OpenAI, ScriptID: constants.AutoScriptID, Protocol: constants.ProtocolOpenAI},
+		Route{Path: autoURLs.Anthropic, ScriptID: constants.AutoScriptID, Protocol: constants.ProtocolAnthropic},
+		Route{Path: autoURLs.Responses, ScriptID: constants.AutoScriptID, Protocol: constants.ProtocolResponses},
+	)
 	return routes
 }
 
